@@ -1,0 +1,88 @@
+# Tomato — local development. Run commands from the repository root.
+# Set POSTGRES_PASSWORD in .env before first startup. Use a URL-safe value
+# (e.g. openssl rand -hex 24) because it is interpolated into both DSNs.
+# docker compose up -d --wait
+#
+# Once uv.lock, Alembic migrations and the Python app exist:
+# docker compose run --rm api uv run --locked --no-dev alembic upgrade head
+# On a fresh database only, install the Procrastinate schema:
+# docker compose run --rm api uv run --locked --no-dev procrastinate --app=app.infrastructure.queue.app schema --apply
+# docker compose --profile app up -d
+# docker compose --profile app logs -f api worker
+
+name: tomato
+
+x-python: &python
+  profiles: [app]
+  image: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
+  working_dir: /app
+  init: true
+  volumes:
+    - .:/app:ro
+  env_file:
+    - .env
+  environment:
+    PYTHONPATH: /app
+    PYTHONUNBUFFERED: "1"
+    PYTHONDONTWRITEBYTECODE: "1"
+    UV_PROJECT_ENVIRONMENT: /opt/venv
+    DATABASE_URL: "postgresql+psycopg://${POSTGRES_USER:-tomato}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-tomato}"
+    QUEUE_DATABASE_URL: "postgresql://${POSTGRES_USER:-tomato}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-tomato}"
+    REDIS_URL: redis://redis:6379/0
+  depends_on:
+    postgres:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-tomato}
+      POSTGRES_USER: ${POSTGRES_USER:-tomato}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", 'pg_isready -h 127.0.0.1 -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"']
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 10s
+
+  redis:
+    image: redis:7.4-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec"]
+    ports:
+      - "127.0.0.1:6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  api:
+    <<: *python
+    command: >-
+      uv run --locked --no-dev uvicorn app.main:app
+      --host 0.0.0.0 --port 8000
+    ports:
+      - "127.0.0.1:8000:8000"
+
+  worker:
+    <<: *python
+    command: >-
+      uv run --locked --no-dev procrastinate
+      --app=app.infrastructure.queue.app worker
+    stop_grace_period: 45s
+
+volumes:
+  postgres_data:
+  redis_data:
