@@ -1,0 +1,64 @@
+from http import HTTPStatus
+from uuid import uuid4
+
+import structlog
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from starlette.exceptions import HTTPException
+
+log = structlog.get_logger()
+
+
+def error_response(
+    request: Request, status: int, code: str, message: str, headers=None
+) -> JSONResponse:
+    return JSONResponse(
+        {
+            "error": {
+                "code": code,
+                "message": message,
+                "request_id": request.state.request_id,
+            }
+        },
+        status_code=status,
+        headers=headers,
+    )
+
+
+def install_http_handlers(app: FastAPI) -> None:
+    @app.middleware("http")
+    async def request_context(request: Request, call_next):
+        request_id = uuid4().hex
+        request.state.request_id = request_id
+        with structlog.contextvars.bound_contextvars(request_id=request_id):
+            try:
+                response = await call_next(request)
+            except Exception as exc:  # noqa: BLE001 - sanitize all unhandled request errors
+                # Exceptions may contain SQL, connection strings or request data.
+                log.error("request_failed", error_type=type(exc).__name__)
+                response = error_response(
+                    request, 500, "INTERNAL_ERROR", "Internal server error."
+                )
+            response.headers["X-Request-ID"] = request_id
+            route = request.scope.get("route")
+            log.info(
+                "request_completed",
+                method=request.method,
+                route=getattr(route, "path", None),
+                status=response.status_code,
+            )
+            return response
+
+    @app.exception_handler(HTTPException)
+    async def http_error(request: Request, exc: HTTPException):
+        status = HTTPStatus(exc.status_code)
+        return error_response(
+            request, status.value, status.name, status.phrase, exc.headers
+        )
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_error(request: Request, exc: RequestValidationError):
+        return error_response(
+            request, 422, "INVALID_REQUEST", "Invalid request fields."
+        )

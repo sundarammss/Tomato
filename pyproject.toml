@@ -1,7 +1,7 @@
 [project]
 name = "tomato"
 version = "0.1.0"
-description = "Add your description here"
+description = "Real-time food delivery and dispatch backend"
 readme = "README.md"
 authors = [
     { name = "Shanmugasundaram M", email = "shanmugasundaramm13@gmail.com" }
@@ -11,6 +11,9 @@ dependencies = [
     "alembic>=1.20.1",
     "email-validator>=2.4.0",
     "fastapi>=0.135.0",
+    "haversine>=2.9.0",
+    "httpx>=0.29.0",
+    "openai>=3.76.1",
     "procrastinate>=3.8,<4",
     "psycopg[binary,pool]>=3.3.10",
     "pwdlib[argon2]>=0.4.2",
@@ -37,9 +40,22 @@ dev = [
     "faker>=40.83.0",
     "httpx-sse>=0.4.3",
     "hypothesis>=6.177.3",
+    "mypy>=2.5.0",
+    "pre-commit>=4.7.0",
     "pytest>=9.2.0",
     "pytest-asyncio>=1.5.0",
     "pytest-cov>=7.1.0",
+    "pytest-mock>=3.17.0",
+    "respx>=0.23.1",
     "ruff>=0.17.8",
     "testcontainers[postgres,redis]>=4.15.0",
 ]
+
+[tool.uv.build-backend]
+module-name = ["tomato", "app"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+markers = ["integration: requires isolated PostgreSQL and Redis containers via Docker"]

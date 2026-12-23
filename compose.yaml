@@ -3,7 +3,7 @@
 # (e.g. openssl rand -hex 24) because it is interpolated into both DSNs.
 # docker compose up -d --wait
 #
-# Once uv.lock, Alembic migrations and the Python app exist:
+# Initialize the application schema:
 # docker compose run --rm api uv run --locked --no-dev alembic upgrade head
 # On a fresh database only, install the Procrastinate schema:
 # docker compose run --rm api uv run --locked --no-dev procrastinate --app=app.infrastructure.queue.app schema --apply
@@ -72,7 +72,7 @@ services:
     <<: *python
     command: >-
       uv run --locked --no-dev uvicorn app.main:app
-      --host 0.0.0.0 --port 8000
+      --host 0.0.0.0 --port 8000 --no-access-log
     ports:
       - "127.0.0.1:8000:8000"
 
