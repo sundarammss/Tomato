@@ -28,7 +28,31 @@ async def test_public_endpoints_without_dependencies():
         assert docs.status_code == 200
         assert "/openapi.json" in docs.text
         spec = await client.get("/openapi.json")
-        assert set(spec.json()["paths"]) == {"/health", "/ready"}
+        paths = spec.json()["paths"]
+        assert set(paths) == {
+            "/health",
+            "/ready",
+            "/api/orders",
+            "/api/orders/{id}",
+        }
+        create = paths["/api/orders"]["post"]
+        read = paths["/api/orders/{id}"]["get"]
+        assert create["security"] == read["security"] == [{"HTTPBearer": []}]
+        key = create["parameters"][0]
+        assert (key["name"], key["in"], key["required"]) == (
+            "Idempotency-Key",
+            "header",
+            True,
+        )
+        assert set(create["responses"]) == {
+            "200",
+            "201",
+            "401",
+            "403",
+            "404",
+            "409",
+            "422",
+        }
         assert health.headers["x-request-id"] != docs.headers["x-request-id"]
 
         missing = await client.post("/api/eval/actors")

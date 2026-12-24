@@ -10,6 +10,7 @@ from app.core.http import install_http_handlers
 from app.infrastructure.database import create_engine
 from app.modules import health
 from app.modules.actors import routes as actors
+from app.modules.orders import routes as orders
 from app.workers import create_queue
 
 log = structlog.get_logger()
@@ -38,6 +39,7 @@ def create_app(settings: APISettings) -> FastAPI:
     app.state.settings = settings
     install_http_handlers(app)
     app.include_router(health.router)
+    app.include_router(orders.router)
     if settings.enable_eval_routes:
         app.include_router(actors.router)
     return app

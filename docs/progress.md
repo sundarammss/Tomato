@@ -61,7 +61,7 @@ No failed or blocked P01 checks remain. **UNRUN** — Upgrading a pre-existing o
 
 ## P02 · JWT, roles and evaluation actors
 
-**PASS · 2026-12-24** — P02 complete. P03 has not started.
+**PASS · 2026-12-24** — P02 verified again before P03.
 
 ### Behavior and decisions
 
@@ -90,6 +90,38 @@ The final suite also verified these cases.
 
 ### Scope and next step
 
-No P02 checks remain failed or blocked. The local flag stays off. The shared development database was left untouched. Follow the [P01 upgrade steps](../README.md#upgrade-from-p01) for an existing installation. Future resource-specific ownership checks remain **UNRUN** until those routes exist.
+No P02 checks remain failed or blocked. The local flag stays off. The shared development database was left untouched. See the [upgrade instructions](../README.md#upgrade-from-p01-or-p02) for an existing installation.
 
-**Next** — P03 covers orders, idempotency and history. Stop here until requested.
+## P03 · Orders, idempotency and history
+
+**PASS · 2026-12-24** — Creation and retrieval are complete. P04 has not started.
+
+### Behavior and decisions
+
+- `POST /api/orders` accepts a customer JWT, exactly one `Idempotency-Key` and the restaurant, delivery coordinates and numeric INR total. It returns 201 for creation, 200 with the same ID and current state on a matching retry, and 409 for changed input. The key is scoped to the authenticated customer.
+- `GET /api/orders/{id}` permits the owner, owning restaurant, assigned rider or admin. Missing orders and unrelated actors receive the same 404. See the [request walkthrough](../README.md#create-retry-and-read-an-order) for examples, validation bounds and error codes.
+- Migration `0002_orders` follows `0001_actors`. The first insert claims the customer and key using PostgreSQL `ON CONFLICT DO NOTHING RETURNING`. Only the winner creates the order and initial event. A deferred composite foreign key checks order ownership at commit. Under PostgreSQL READ COMMITTED, a conflicting request uses a new statement to read the committed winner and compare fingerprints. Rollback releases the claim.
+- Fingerprints cover the canonical restaurant UUID, validated coordinates and integer paise. Decimal JSON parsing prevents an extra fraction of a paisa disappearing before validation. The mock accepts customer quotes. Trusted pricing remains outside the competition contract.
+- The domain service applies authorization, payment prerequisites, legal steps, cancellation limits and terminal states. Each successful step appends the actor, UTC timestamp and old/new state. A partial unique index permits only one initial event per order. New orders start PLACED with payment PENDING and no rider.
+
+### Verification
+
+| Result | Command or check | Observed outcome |
+|---|---|---|
+| PASS | Before edits, `uv lock --check`, `uv run ruff check .`, `uv run ruff format --check .`, `uv run pytest -q` | 41 passed in 39.87 s, including P02 credentials, role boundaries and the P01 real worker. |
+| PASS | `uv run pytest -q tests/test_actors_integration.py tests/test_integration.py --tb=short` | 7 passed with the new migration. Upgrade, downgrade, reapplication, queue schema preservation and worker execution all succeeded. |
+| PASS | `uv lock --check`, `uv run ruff check .`, `uv run ruff format --check .`, `git diff --check` | 96 packages resolved. Lint, formatting for 43 files and whitespace checks passed. |
+| PASS | `uv run pytest -q --tb=short` | 88 passed in 57.32 s, no skips. Included 73 unit and 15 integration cases using isolated PostgreSQL 17 and Redis 7.4. |
+| PASS | `uv run pytest -q tests/test_orders_integration.py -k twenty` | Both race cases passed independently in 18.00 s. Six other tests were deselected. |
+
+The 20-request test used a synchronization barrier and separate request sessions. With identical input, one request returned 201 and 19 returned 200 with the same ID. Racing two totals ten times each produced one 201, nine matching replays and ten 409 conflicts. In each case the committed counts increased by exactly one order, one initial event and one key.
+
+Tests also verified two customers using the same key, invalid totals and locations, unknown restaurants, cross-actor reads, rollback after explicitly flushing all three rows, key reuse after failure and current-state replay after an internal cancellation. PostgreSQL rejected an invalid amount, duplicate placement history and a key reassigned to the wrong customer.
+
+A separate temporary Compose project ran the README fresh installation with runtime-only dependencies, evaluation enabled, tmpfs storage and an ephemeral loopback port. Three live HTTP races with 20 requests each produced three 201 responses and 57 replays. Direct PostgreSQL counts showed three orders, three events and three keys. Each readback, cross-customer 404 and changed-total 409 passed. Readiness, docs, OpenAPI and `alembic check` passed. The temporary stack was removed without modifying shared data.
+
+### Scope and next step
+
+No failed or blocked P03 checks remain. Status changes were tested internally. Payment verification, public status changes and real rider assignment are outside P03. The shared development database was left untouched.
+
+**Next** — P04 covers signed payments and restaurant acceptance.

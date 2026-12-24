@@ -1,0 +1,78 @@
+import hashlib
+import json
+from uuid import UUID, uuid4
+
+from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.errors import DomainError
+from app.modules.actors.models import Actor, Restaurant
+from app.modules.orders.domain import can_read, transition
+from app.modules.orders.models import (
+    Order,
+    OrderIdempotency,
+    OrderStatus,
+    PaymentStatus,
+)
+from app.modules.orders.schemas import OrderCreate
+
+
+def fingerprint(payload: OrderCreate) -> str:
+    location = payload.delivery_location
+    # Use the same values as persistence, including a single representation of +/-0.
+    normalized = [
+        str(payload.restaurant_id),
+        location.lat or 0.0,
+        location.lng or 0.0,
+        payload.total_paise,
+    ]
+    return hashlib.sha256(
+        json.dumps(normalized, separators=(",", ":")).encode()
+    ).hexdigest()
+
+
+async def create_order(
+    session: AsyncSession, actor: Actor, payload: OrderCreate, key: str
+) -> tuple[Order, bool]:
+    """Return the order and whether this transaction created it."""
+    digest = fingerprint(payload)
+    claim = (
+        insert(OrderIdempotency)
+        .values(customer_id=actor.id, key=key, fingerprint=digest, order_id=uuid4())
+        .on_conflict_do_nothing(index_elements=["customer_id", "key"])
+        .returning(OrderIdempotency.order_id)
+    )
+    order_id = await session.scalar(claim)
+    if order_id is None:
+        # At READ COMMITTED this new statement sees the winning transaction's row.
+        existing = await session.get_one(OrderIdempotency, (actor.id, key))
+        if existing.fingerprint != digest:
+            raise DomainError(
+                409,
+                "IDEMPOTENCY_CONFLICT",
+                "Key already used for a different order request.",
+            )
+        return await session.get_one(Order, existing.order_id), False
+
+    if await session.get(Restaurant, payload.restaurant_id) is None:
+        raise DomainError(404, "RESTAURANT_NOT_FOUND", "Restaurant not found.")
+
+    order = Order(
+        id=order_id,
+        customer_id=actor.id,
+        restaurant_id=payload.restaurant_id,
+        delivery_lat=payload.delivery_location.lat,
+        delivery_lng=payload.delivery_location.lng,
+        total_paise=payload.total_paise,
+        payment_status=PaymentStatus.PENDING,
+    )
+    transition(order, actor, OrderStatus.PLACED)
+    session.add(order)
+    return order, True
+
+
+async def read_order(session: AsyncSession, actor: Actor, order_id: UUID) -> Order:
+    order = await session.get(Order, order_id)
+    if order is None or not can_read(order, actor):
+        raise DomainError(404, "ORDER_NOT_FOUND", "Order not found.")
+    return order

@@ -8,6 +8,7 @@ from sqlalchemy.pool import NullPool
 from app.core.config import Settings
 from app.infrastructure.database import Base
 from app.modules.actors import models  # noqa: F401 - register application tables
+from app.modules.orders import models as order_models  # noqa: F401
 
 url = Settings().database_url.get_secret_value()
 

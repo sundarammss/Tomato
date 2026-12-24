@@ -1,6 +1,6 @@
 # Tomato
 
-Tomato is a real-time food delivery backend. FastAPI and a separate Procrastinate worker share PostgreSQL 17 and Redis 7.4. P02 adds authenticated actors and an optional evaluation endpoint to the health checks and documentation. See [phase evidence](docs/progress.md).
+Tomato is a real-time food delivery backend. FastAPI and a separate Procrastinate worker share PostgreSQL 17 and Redis 7.4. Customers can create orders, retry safely and read their orders. The optional evaluation endpoint provisions test actors. See [phase evidence](docs/progress.md).
 
 ## First run
 
@@ -34,9 +34,9 @@ uv run procrastinate --app=app.infrastructure.queue.app worker
 
 The local URLs in `.env.example` expand the PostgreSQL variables and use `localhost`. Compose supplies `postgres` and `redis` as hostnames inside containers. `DATABASE_URL` uses `postgresql+psycopg://` and `QUEUE_DATABASE_URL` uses `postgresql://`. The rest of both URLs must match. Keep passwords URL-safe. Keep `ENABLE_EVAL_ROUTES=false` outside isolated evaluation environments.
 
-## Upgrade from P01
+## Upgrade from P01 or P02
 
-Preserve your PostgreSQL password and existing queue schema. Add a separate signing key if missing, apply the actor migration, then recreate the Python services to pick up the new code and settings.
+Preserve your PostgreSQL password and existing queue schema. Add a separate signing key if missing, apply the outstanding migrations, then recreate the Python services to pick up the new code and settings.
 
 ```bash
 if ! grep -q '^JWT_SECRET=' .env; then
@@ -62,13 +62,14 @@ curl -fsS http://127.0.0.1:8000/api/eval/actors \
   -H 'Content-Type: application/json' -d "$batch" -o "$credentials/actors.json"
 uv run python -c 'import json,sys; print({k:len(v) for k,v in json.load(sys.stdin).items()})' < "$credentials/actors.json"
 ENABLE_EVAL_ROUTES=false docker compose --profile app up -d
+curl --retry 20 --retry-all-errors --retry-delay 2 -fsS http://127.0.0.1:8000/ready
 ```
 
 With host Uvicorn, set the flag before starting the process. With the flag off, the route is absent from OpenAPI and returns the standard 404. Disabling creation leaves existing credentials valid until expiration.
 
 - `POST /api/eval/actors` requires the five fields shown. Counts are integers from 0 to 500 per group. Capacity is an integer from 1 to 10. Finite latitude spans −90 to 90 and longitude −180 to 180. Invalid values, additional fields and attempted role selection return 422.
 - Success returns 200 with `riders`, `restaurants` and `customers` arrays. Each entry contains a string `id` and `token`. Riders also include `capacity`. Each request creates new actors in one transaction. Restaurants use the exact supplied pickup point. Each rider receives fixed slots numbered 1 through capacity and starts offline.
-- Send credentials as `Authorization: Bearer <JWT>`. The server accepts only HS256, requires a subject, role and expiration, then checks the stored actor. Tokens last one hour. Invalid credentials return 401 with a Bearer challenge. Valid credentials with a disallowed role or subject return 403. Protected business endpoints arrive in later phases.
+- Send credentials as `Authorization: Bearer <JWT>`. The server accepts only HS256, requires a subject, role and expiration, then checks the stored actor. Tokens last one hour. Invalid credentials return 401 with a Bearer challenge. Disallowed roles return 403. Order reads conceal unrelated orders with 404.
 
 ### Local credentials
 
@@ -82,6 +83,42 @@ uv run python -m app.modules.actors.cli issue-token "$actor_id" > "$credentials/
 ```
 
 Admin creation and token reissue return `id` and `token`. Reissue reads the existing actor's role from PostgreSQL. Remove the private credential files after use.
+
+## Create, retry and read an order
+
+Start with the [first-run setup](#first-run) or [upgrade an existing stack](#upgrade-from-p01-or-p02). Use the private JSON file from [Evaluation actors](#evaluation-actors) in the same shell. The public evaluation route can stay disabled once you have the credentials.
+
+```bash
+uv run python - "$credentials/actors.json" <<'PYTHON'
+import json, sys, uuid
+import httpx
+
+with open(sys.argv[1]) as source:
+    actors = json.load(source)
+headers = {"Authorization": "Bearer " + actors["customers"][0]["token"]}
+payload = {
+    "restaurant_id": actors["restaurants"][0]["id"],
+    "delivery_location": {"lat": 13.09, "lng": 80.28},
+    "total": 250.25,
+}
+key = {"Idempotency-Key": str(uuid.uuid4())}
+with httpx.Client(base_url="http://127.0.0.1:8000", headers=headers) as client:
+    for expected in (201, 200):
+        response = client.post("/api/orders", headers=key, json=payload)
+        assert response.status_code == expected, response.text
+        print(expected, response.json()["id"])
+    order = client.get("/api/orders/" + response.json()["id"])
+    order.raise_for_status()
+    print(order.json())
+PYTHON
+```
+
+- **Create** — `POST /api/orders` requires a customer JWT and exactly one `Idempotency-Key` (1–255 visible ASCII characters, no spaces). Use a fresh key for each intended order. The customer ID comes from the token. New orders return 201 with `id`, `status` (`PLACED`), `total`, `payment_status` (`PENDING`), `rider_id` (null), `created_at` and `updated_at` in UTC.
+- **Retry** — Reusing the same key and normalized payload returns 200 with the same ID and current order state. A different restaurant, location or total returns 409 with `IDEMPOTENCY_CONFLICT`. Each customer has an independent key space. Failed transactions release the key.
+- **Read** — `GET /api/orders/{id}` permits the owning customer, owning restaurant, assigned rider and admin. Missing and unrelated orders both return 404. A missing restaurant on creation returns 404. Invalid credentials return 401, non-customer creation returns 403 and invalid fields or missing keys return 422.
+- **Amount** — Supply a positive JSON number in INR with up to two decimal places, at most 9,999,999,999,999.99. The API validates decimal precision before storing integer paise and returns numeric INR. The competition mock accepts a customer quote. Real commerce would need server-side pricing from a trusted catalog.
+
+The service records each legal transition with actor, timestamp and previous and new state. Only creation and retrieval are exposed in P03.
 
 ## Verify the services
 
@@ -98,7 +135,7 @@ docker compose logs --tail 20 worker
 
 ## Schema changes
 
-Run `uv run alembic upgrade head` for application migrations and `uv run alembic check` to check for pending changes. Revision `0001_actors` creates actors, restaurants, riders and rider slots. Alembic limits reflection to registered application tables. Review explicit table removals when writing migrations.
+Run `uv run alembic upgrade head` for application migrations and `uv run alembic check` to check for pending changes. Revision `0001_actors` creates actors, restaurants, riders and rider slots. Revision `0002_orders` adds orders, history and customer-scoped idempotency keys. Alembic limits reflection to registered application tables. Review explicit table removals when writing migrations.
 
 For a **Procrastinate upgrade**, record the installed schema version (3.12.0 on this fresh install) and back up the database. Follow the [upstream migration procedure](https://github.com/procrastinate-org/procrastinate/blob/3.12.0/docs/howto/production/migrations.md). Stop all API and worker processes. With the target release installed locally, list the bundled SQL files.
 
@@ -124,6 +161,6 @@ uv run ruff format --check .
 uv run pytest -q
 ```
 
-Use `uv run pytest -q tests/test_actors_integration.py` for the P02 walkthrough, `uv run pytest -q tests/test_integration.py` for the P01 transaction demo or `uv run pytest -q -m "not integration"` for unit tests alone. Integration requires a working Docker daemon and permission to start Testcontainers. It starts isolated PostgreSQL and Redis containers and runs migrations and a real one-shot CLI worker. No running development stack is required.
+Run `uv run pytest -q tests/test_orders_integration.py -k twenty` for the P03 race demonstration. Use `uv run pytest -q tests/test_actors_integration.py` for the P02 walkthrough, `uv run pytest -q tests/test_integration.py` for the P01 transaction demo or `uv run pytest -q -m "not integration"` for unit tests alone. Integration requires a working Docker daemon and permission to start Testcontainers. It starts isolated PostgreSQL and Redis containers and runs migrations and a real one-shot CLI worker. No running development stack is required.
 
 The enqueue helper flushes pending ORM changes and passes the same Psycopg async connection to Procrastinate. The session owns commit, rollback and close. The integration test checks visibility from another session before and after commit, forces rollback, triggers a queue lock conflict and verifies the worker changed the committed row. The test table and job live only in the test suite.

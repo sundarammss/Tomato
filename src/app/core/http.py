@@ -8,6 +8,8 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from starlette.exceptions import HTTPException
 
+from app.core.errors import DomainError
+
 log = structlog.get_logger()
 
 
@@ -55,6 +57,10 @@ def install_http_handlers(app: FastAPI) -> None:
                 status=response.status_code,
             )
             return response
+
+    @app.exception_handler(DomainError)
+    async def domain_error(request: Request, exc: DomainError):
+        return error_response(request, exc.status, exc.code, str(exc))
 
     @app.exception_handler(HTTPException)
     async def http_error(request: Request, exc: HTTPException):

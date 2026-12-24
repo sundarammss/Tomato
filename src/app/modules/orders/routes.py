@@ -1,0 +1,79 @@
+import json
+from decimal import Decimal
+from typing import Annotated
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, Header, Request, Response
+from fastapi.routing import APIRoute
+
+from app.core.errors import DomainError
+from app.core.http import ErrorResponse
+from app.modules.actors.auth import current_actor, require_roles
+from app.modules.actors.models import Actor, Role
+from app.modules.orders import service
+from app.modules.orders.schemas import OrderCreate, OrderResponse
+
+
+class OrderRequest(Request):
+    async def json(self):
+        # Parsing through a float first can round away a fraction of a paisa.
+        return json.loads(await self.body(), parse_float=Decimal)
+
+
+class OrderRoute(APIRoute):
+    def get_route_handler(self):
+        handle = super().get_route_handler()
+
+        async def handle_order(request: Request) -> Response:
+            return await handle(OrderRequest(request.scope, request.receive))
+
+        return handle_order
+
+
+router = APIRouter(
+    prefix="/api/orders",
+    route_class=OrderRoute,
+    tags=["Orders"],
+    responses={code: {"model": ErrorResponse} for code in (401, 404, 422)},
+)
+
+
+@router.post(
+    "",
+    status_code=201,
+    responses={
+        200: {"model": OrderResponse, "description": "Idempotent replay"},
+        403: {"model": ErrorResponse},
+        409: {"model": ErrorResponse},
+    },
+)
+async def create_order(
+    request: Request,
+    response: Response,
+    payload: OrderCreate,
+    actor: Annotated[Actor, Depends(require_roles(Role.CUSTOMER))],
+    key: Annotated[
+        str,
+        Header(
+            alias="Idempotency-Key", min_length=1, max_length=255, pattern=r"^[!-~]+$"
+        ),
+    ],
+) -> OrderResponse:
+    """Create an order or return the original order for a matching retry."""
+    if len(request.headers.getlist("Idempotency-Key")) != 1:
+        raise DomainError(422, "INVALID_REQUEST", "Supply exactly one Idempotency-Key.")
+    async with request.app.state.sessions.begin() as session:
+        order, created = await service.create_order(session, actor, payload, key)
+        if not created:
+            response.status_code = 200
+        return OrderResponse.from_order(order)
+
+
+@router.get("/{id}")
+async def get_order(
+    request: Request, id: UUID, actor: Annotated[Actor, Depends(current_actor)]
+) -> OrderResponse:
+    """Read an order as the owner, its restaurant, its assigned rider or an admin."""
+    async with request.app.state.sessions() as session:
+        order = await service.read_order(session, actor, id)
+        return OrderResponse.from_order(order)
