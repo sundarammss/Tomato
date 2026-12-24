@@ -2,6 +2,7 @@ import hashlib
 import json
 from uuid import UUID, uuid4
 
+from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -10,6 +11,7 @@ from app.modules.actors.models import Actor, Restaurant
 from app.modules.orders.domain import can_read, transition
 from app.modules.orders.models import (
     Order,
+    OrderEvent,
     OrderIdempotency,
     OrderStatus,
     PaymentStatus,
@@ -75,4 +77,37 @@ async def read_order(session: AsyncSession, actor: Actor, order_id: UUID) -> Ord
     order = await session.get(Order, order_id)
     if order is None or not can_read(order, actor):
         raise DomainError(404, "ORDER_NOT_FOUND", "Order not found.")
+    return order
+
+
+async def lock_order(session: AsyncSession, order_id: UUID) -> Order:
+    """Serialize payment and status decisions against the latest stored state."""
+    order = await session.get(
+        Order, order_id, with_for_update=True, populate_existing=True
+    )
+    if order is None:
+        raise DomainError(404, "ORDER_NOT_FOUND", "Order not found.")
+    return order
+
+
+async def change_status(
+    session: AsyncSession, actor: Actor, order_id: UUID, target: OrderStatus
+) -> Order:
+    if target not in {OrderStatus.ACCEPTED, OrderStatus.CANCELLED}:
+        raise DomainError(
+            409, "INVALID_TRANSITION", "That status change is unavailable."
+        )
+
+    order = await lock_order(session, order_id)
+    if order.status == target and can_read(order, actor):
+        # Only the actor who made this change can replay it without a new event.
+        changed_by = await session.scalar(
+            select(OrderEvent.actor_id)
+            .where(OrderEvent.order_id == order.id, OrderEvent.new_status == target)
+            .order_by(OrderEvent.id.desc())
+            .limit(1)
+        )
+        if changed_by == actor.id:
+            return order
+    transition(order, actor, target)
     return order

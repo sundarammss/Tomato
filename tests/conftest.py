@@ -1,8 +1,15 @@
+import json
 import secrets
 
+import httpx
 import pytest
+import pytest_asyncio
 from testcontainers.community.postgres import PostgresContainer
 from testcontainers.community.redis import RedisContainer
+
+from app.api import create_app
+from app.core.config import APISettings
+from tests.helpers import run_cli
 
 
 @pytest.fixture(scope="module")
@@ -23,4 +30,45 @@ def isolated_services():
         )
         monkeypatch.setenv("JWT_SECRET", secrets.token_hex(32))
         monkeypatch.setenv("ENABLE_EVAL_ROUTES", "false")
+        monkeypatch.setenv("PAYMENT_WEBHOOK_SECRET", secrets.token_hex(32))
+        monkeypatch.setenv("PAYMENT_WEBHOOK_TOLERANCE_SECONDS", "300")
         yield
+
+
+BATCH = {
+    "riders": 2,
+    "customers": 2,
+    "restaurants": 2,
+    "near": {"lat": 13.0827, "lng": 80.2707},
+    "rider_capacity": 2,
+}
+
+
+@pytest_asyncio.fixture(scope="module", loop_scope="module")
+async def orders_migrated(isolated_services):
+    await run_cli("alembic", "upgrade", "0001_actors")
+    admin = json.loads(await run_cli("app.modules.actors.cli", "create-admin"))
+    await run_cli("alembic", "upgrade", "head")
+    await run_cli("alembic", "check")
+    return admin
+
+
+@pytest.fixture
+async def api(orders_migrated):
+    app = create_app(APISettings(enable_eval_routes=True))
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client,
+    ):
+        response = await client.post("/api/eval/actors", json=BATCH)
+        assert response.status_code == 200
+        actors = response.json()
+        actors["admin"] = orders_migrated
+        payload = {
+            "restaurant_id": actors["restaurants"][0]["id"],
+            "delivery_location": {"lat": 13.09, "lng": 80.28},
+            "total": 250.25,
+        }
+        yield client, app.state.sessions, actors, payload

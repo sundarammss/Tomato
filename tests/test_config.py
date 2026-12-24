@@ -90,3 +90,17 @@ def test_api_requires_independent_jwt_secret(monkeypatch, secret):
         APISettings(_env_file=None)
     assert "p" * 40 not in str(error.value)
     assert "w" * 40 not in str(error.value)
+
+
+def test_webhook_tolerance(monkeypatch):
+    for key, setting in ENV.items():
+        monkeypatch.setenv(key, setting)
+    monkeypatch.setenv("JWT_SECRET", "x" * 64)
+    monkeypatch.delenv("PAYMENT_WEBHOOK_SECRET", raising=False)
+    monkeypatch.delenv("PAYMENT_WEBHOOK_TOLERANCE_SECONDS", raising=False)
+    assert APISettings(_env_file=None).payment_webhook_tolerance_seconds == 300
+    monkeypatch.setenv("PAYMENT_WEBHOOK_TOLERANCE_SECONDS", "30")
+    assert APISettings(_env_file=None).payment_webhook_tolerance_seconds == 30
+    monkeypatch.setenv("PAYMENT_WEBHOOK_TOLERANCE_SECONDS", "-1")
+    with pytest.raises(ValidationError):
+        APISettings(_env_file=None)

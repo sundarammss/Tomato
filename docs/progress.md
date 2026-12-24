@@ -90,11 +90,11 @@ The final suite also verified these cases.
 
 ### Scope and next step
 
-No P02 checks remain failed or blocked. The local flag stays off. The shared development database was left untouched. See the [upgrade instructions](../README.md#upgrade-from-p01-or-p02) for an existing installation.
+No P02 checks remain failed or blocked. The local flag stays off. The shared development database was left untouched. See the [upgrade instructions](../README.md#upgrade-from-p01-p02-or-p03) for an existing installation.
 
 ## P03 · Orders, idempotency and history
 
-**PASS · 2026-12-24** — Creation and retrieval are complete. P04 has not started.
+**PASS · 2026-12-24** — Creation and retrieval were verified again before P04.
 
 ### Behavior and decisions
 
@@ -124,4 +124,36 @@ A separate temporary Compose project ran the README fresh installation with runt
 
 No failed or blocked P03 checks remain. Status changes were tested internally. Payment verification, public status changes and real rider assignment are outside P03. The shared development database was left untouched.
 
-**Next** — P04 covers signed payments and restaurant acceptance.
+## P04 · Signed payments and restaurant acceptance
+
+**PASS · 2026-12-24** — A signed success unlocks one restaurant acceptance. Invalid requests leave orders and payment receipts unchanged.
+
+### Behavior and decisions
+
+- `POST /api/payments/webhook` verifies a single `X-Signature` over the timestamp, a literal period and the original bytes using HMAC-SHA256 and [Python's digest comparison](https://docs.python.org/3.12/library/hmac.html#hmac.compare_digest). Verification runs before FastAPI parses JSON. Each delivery must be within the configured tolerance, inclusive of ±300 seconds by default. The webhook requires no JWT and returns 503 without a signing key.
+- Orders and webhooks share decimal JSON parsing, reject duplicate properties and compare integer paise. A matching amount is required even for a second provider ID. For retries, a normalized fingerprint covers the ID, event type, order UUID and paise. A fresh signature or re-encoded JSON can therefore represent the same payment. A conflicting use of the ID returns 409.
+- Migration `0003_payment_events` gives provider IDs a global primary key. A partial unique index also limits each order to one applied receipt. PostgreSQL resolves competing claims even when requests lock different orders. If an amount check fails, the transaction rolls back the claim. A valid second ID is retained for audit without updating the already paid order.
+- Payment, acceptance and cancellation take the same [PostgreSQL row lock](https://www.postgresql.org/docs/17/explicit-locking.html#LOCKING-ROWS) before deciding. Payment changes only payment state and the update time. A cancelled order stays CANCELLED when paid late and the receipt has `requires_review=true`.
+- `POST /api/orders/{id}/status` checks the JWT and ownership. The owning restaurant can accept a paid PLACED order. The customer can cancel while PLACED, and the owning restaurant or an admin can cancel through READY. A retry by the actor who made the current change returns the order without adding history. See the [signed walkthrough](../README.md#pay-and-accept-an-order) for the request bodies, settings and response codes.
+
+### Verification
+
+| Result | Command or check | Observed outcome |
+|---|---|---|
+| PASS | Before edits, `uv lock --check`, `uv run ruff check .`, `uv run ruff format --check .`, `uv run pytest -q` | 88 passed in 55.57 s. P03 replay, conflicting payloads, rollback, access checks and both 20-request races passed. |
+| PASS | `uv lock --check`, `uv run ruff check .`, `uv run ruff format --check .`, `git diff --check` | 96 packages, unchanged dependencies and lockfile, 53 formatted Python files. |
+| PASS | `uv run pytest -q` | 135 passed in 75.64 s, no skips. 108 unit and 27 integration cases, including PostgreSQL 17, Redis 7.4, migrations up/down/up, queue schema preservation and actual worker execution. |
+| PASS | `uv run pytest -q tests/test_payments_integration.py` | All 12 P04 integration cases passed independently in 16.39 s. |
+| PASS | Temporary Compose project with runtime-only packages, tmpfs databases and a random loopback port | API and worker started. `/ready` returned 200 after startup retries and `alembic check` detected no outstanding operations. |
+
+The concurrency tests ran 20 identical payment requests and separately 20 distinct IDs on one order. Each run applied payment once. Twenty concurrent restaurant requests added one ACCEPTED event. Two orders racing for the same provider ID produced one 200 and one 409. Customer cancellation racing acceptance had one winner. Racing payment with cancellation preserved both the money and the terminal status.
+
+Tests also covered malformed and stale signatures, altered whitespace, wrong secrets, missing orders, incorrect totals, attempted payment overrides, unauthorized transitions, rollback after flush and rejection of a second applied receipt by PostgreSQL.
+
+The live HTTP rehearsal used two orders. Unpaid acceptance returned 409 and tampered bodies returned 401. Each order received 20 valid deliveries of one signed event and 20 acceptance attempts. SQL showed two applied receipts, one flagged for review, two placements, one acceptance and one cancellation. The temporary stack was removed and shared development data was left untouched.
+
+### Scope and next step
+
+No P04 checks remain failed or blocked. Existing stacks need the [upgrade steps](../README.md#upgrade-from-p01-p02-or-p03). A private webhook key is configured in the ignored local `.env`. Refunds remain manual. READY and rider actions are unavailable.
+
+**Next** — P05 covers rider presence and distance ordering. It has not started.

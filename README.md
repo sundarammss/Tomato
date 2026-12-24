@@ -1,6 +1,6 @@
 # Tomato
 
-Tomato is a real-time food delivery backend. FastAPI and a separate Procrastinate worker share PostgreSQL 17 and Redis 7.4. Customers can create orders, retry safely and read their orders. The optional evaluation endpoint provisions test actors. See [phase evidence](docs/progress.md).
+Tomato is a real-time food delivery backend. FastAPI and a separate Procrastinate worker share PostgreSQL 17 and Redis 7.4. Customers can create orders, retry safely and read their orders. Signed payments unlock restaurant acceptance. Authorized actors can cancel within their allowed window. The optional evaluation endpoint provisions test actors. See [phase evidence](docs/progress.md).
 
 ## First run
 
@@ -10,7 +10,8 @@ Use Python 3.12, uv, Docker with Compose, and OpenSSL. Run from the repository r
 uv sync --locked
 if [ ! -e .env ]; then
   (umask 077 && sed -e "s/^POSTGRES_PASSWORD=$/POSTGRES_PASSWORD=$(openssl rand -hex 24)/" \
-    -e "s/^JWT_SECRET=$/JWT_SECRET=$(openssl rand -hex 32)/" .env.example > .env)
+    -e "s/^JWT_SECRET=$/JWT_SECRET=$(openssl rand -hex 32)/" \
+    -e "s/^PAYMENT_WEBHOOK_SECRET=$/PAYMENT_WEBHOOK_SECRET=$(openssl rand -hex 32)/" .env.example > .env)
 fi
 docker compose up -d --wait
 docker compose run --rm api uv run --locked --no-dev alembic upgrade head
@@ -34,13 +35,16 @@ uv run procrastinate --app=app.infrastructure.queue.app worker
 
 The local URLs in `.env.example` expand the PostgreSQL variables and use `localhost`. Compose supplies `postgres` and `redis` as hostnames inside containers. `DATABASE_URL` uses `postgresql+psycopg://` and `QUEUE_DATABASE_URL` uses `postgresql://`. The rest of both URLs must match. Keep passwords URL-safe. Keep `ENABLE_EVAL_ROUTES=false` outside isolated evaluation environments.
 
-## Upgrade from P01 or P02
+## Upgrade from P01, P02 or P03
 
-Preserve your PostgreSQL password and existing queue schema. Add a separate signing key if missing, apply the outstanding migrations, then recreate the Python services to pick up the new code and settings.
+Preserve your PostgreSQL password and existing queue schema. Add any missing signing keys, apply the outstanding migrations, then recreate the Python services to pick up the new code and settings.
 
 ```bash
 if ! grep -q '^JWT_SECRET=' .env; then
   printf '\nJWT_SECRET=%s\n' "$(openssl rand -hex 32)" >> .env
+fi
+if ! grep -q '^PAYMENT_WEBHOOK_SECRET=' .env; then
+  printf '\nPAYMENT_WEBHOOK_SECRET=%s\n' "$(openssl rand -hex 32)" >> .env
 fi
 docker compose up -d --wait
 uv run alembic upgrade head
@@ -86,7 +90,7 @@ Admin creation and token reissue return `id` and `token`. Reissue reads the exis
 
 ## Create, retry and read an order
 
-Start with the [first-run setup](#first-run) or [upgrade an existing stack](#upgrade-from-p01-or-p02). Use the private JSON file from [Evaluation actors](#evaluation-actors) in the same shell. The public evaluation route can stay disabled once you have the credentials.
+Start with the [first-run setup](#first-run) or [upgrade an existing stack](#upgrade-from-p01-p02-or-p03). Use the private JSON file from [Evaluation actors](#evaluation-actors) in the same shell. The public evaluation route can stay disabled once you have the credentials.
 
 ```bash
 uv run python - "$credentials/actors.json" <<'PYTHON'
@@ -110,6 +114,8 @@ with httpx.Client(base_url="http://127.0.0.1:8000", headers=headers) as client:
     order = client.get("/api/orders/" + response.json()["id"])
     order.raise_for_status()
     print(order.json())
+    with open(sys.argv[1] + ".order", "w") as target:
+        json.dump(order.json(), target)
 PYTHON
 ```
 
@@ -118,7 +124,48 @@ PYTHON
 - **Read** — `GET /api/orders/{id}` permits the owning customer, owning restaurant, assigned rider and admin. Missing and unrelated orders both return 404. A missing restaurant on creation returns 404. Invalid credentials return 401, non-customer creation returns 403 and invalid fields or missing keys return 422.
 - **Amount** — Supply a positive JSON number in INR with up to two decimal places, at most 9,999,999,999,999.99. The API validates decimal precision before storing integer paise and returns numeric INR. The competition mock accepts a customer quote. Real commerce would need server-side pricing from a trusted catalog.
 
-The service records each legal transition with actor, timestamp and previous and new state. Only creation and retrieval are exposed in P03.
+The service records each legal transition with actor, timestamp and previous and new state. Payment receipts are stored separately from order status history.
+
+## Pay and accept an order
+
+Run the [order example](#create-retry-and-read-an-order) first. This local provider example reads the saved order and uses the independent signing secret from the API environment. Keep this key on trusted systems. Set `PAYMENT_WEBHOOK_SECRET=whsec_aiopen_r2_test` **only on the isolated competition deployment**. A missing or blank key disables the webhook with 503. Existing JWT and order operations remain available.
+
+```bash
+uv run python - "$credentials/actors.json" <<'PYTHON'
+import hmac, json, sys, time, uuid
+from pathlib import Path
+import httpx
+from app.core.config import APISettings
+
+actors = json.loads(Path(sys.argv[1]).read_text())
+order = json.loads(Path(sys.argv[1] + ".order").read_text())
+auth = {"Authorization": "Bearer " + actors["restaurants"][0]["token"]}
+path = f"/api/orders/{order['id']}/status"
+body = json.dumps({"id": str(uuid.uuid4()), "type": "payment.succeeded",
+                   "data": {"order_id": order["id"], "amount": order["total"]}}).encode()
+key = APISettings().payment_webhook_secret.get_secret_value().encode()
+with httpx.Client(base_url="http://127.0.0.1:8000") as client:
+    def accept():
+        return client.post(path, headers=auth, json={"status": "ACCEPTED"})
+
+    assert accept().status_code == 409
+    stamp = str(int(time.time()))
+    digest = hmac.digest(key, stamp.encode("ascii") + b"." + body, "sha256").hex()
+    headers = {"X-Signature": f"t={stamp},v1={digest}", "Content-Type": "application/json"}
+    for _ in range(2):
+        payment = client.post("/api/payments/webhook", content=body, headers=headers)
+        assert payment.status_code == 200, payment.text
+    result = accept().raise_for_status().json()
+    assert result == accept().raise_for_status().json()
+    print(result["payment_status"], result["status"])  # PAID ACCEPTED
+PYTHON
+```
+
+- **Webhook** — `POST /api/payments/webhook` requires exactly one `X-Signature` and no JWT. Sign the ASCII Unix timestamp, a period and the unchanged UTF-8 JSON bytes. Missing, malformed, invalid or stale signatures return 401. `PAYMENT_WEBHOOK_TOLERANCE_SECONDS` defaults to 300 in either direction, inclusive.
+- **Validation** — Use `payment.succeeded`, an event ID of 1–255 visible ASCII characters without spaces, the order UUID and the exact numeric INR total. Unknown orders return 404. Invalid fields, duplicate properties and mismatched amounts return 422. A rejected event leaves its ID free for correction.
+- **Retries** — Success returns 200 with `{"received":true}`. Re-signing the same logical event with a fresh timestamp is safe. Reusing its ID with different payment data returns 409. Another valid ID is recorded without applying payment twice. Payment sets `PAID` and leaves the order status unchanged. Payments arriving after cancellation are flagged for manual review. There is no automatic refund.
+- **Status** — `POST /api/orders/{id}/status` requires a bearer token and accepts only the `status` field. The owning restaurant can send `{"status":"ACCEPTED"}` for a paid PLACED order. For `{"status":"CANCELLED"}`, the owning customer may cancel while PLACED and the owning restaurant or admin may cancel through READY. Success and same-actor retries of the current change return 200 with the order.
+- Invalid credentials return 401, unauthorized actors 403, missing orders 404 and invalid fields 422. Unpaid acceptance returns 409 with `PAYMENT_REQUIRED`. Invalid steps and currently unavailable changes including READY and rider actions return 409 with `INVALID_TRANSITION`.
 
 ## Verify the services
 
@@ -135,7 +182,7 @@ docker compose logs --tail 20 worker
 
 ## Schema changes
 
-Run `uv run alembic upgrade head` for application migrations and `uv run alembic check` to check for pending changes. Revision `0001_actors` creates actors, restaurants, riders and rider slots. Revision `0002_orders` adds orders, history and customer-scoped idempotency keys. Alembic limits reflection to registered application tables. Review explicit table removals when writing migrations.
+Run `uv run alembic upgrade head` for application migrations and `uv run alembic check` to check for pending changes. Revision `0001_actors` creates actors, restaurants, riders and rider slots. Revision `0002_orders` adds orders, history and customer-scoped idempotency keys. Revision `0003_payment_events` adds provider receipts and limits each order to one applied payment. Alembic limits reflection to registered application tables. Review explicit table removals when writing migrations.
 
 For a **Procrastinate upgrade**, record the installed schema version (3.12.0 on this fresh install) and back up the database. Follow the [upstream migration procedure](https://github.com/procrastinate-org/procrastinate/blob/3.12.0/docs/howto/production/migrations.md). Stop all API and worker processes. With the target release installed locally, list the bundled SQL files.
 
@@ -161,6 +208,6 @@ uv run ruff format --check .
 uv run pytest -q
 ```
 
-Run `uv run pytest -q tests/test_orders_integration.py -k twenty` for the P03 race demonstration. Use `uv run pytest -q tests/test_actors_integration.py` for the P02 walkthrough, `uv run pytest -q tests/test_integration.py` for the P01 transaction demo or `uv run pytest -q -m "not integration"` for unit tests alone. Integration requires a working Docker daemon and permission to start Testcontainers. It starts isolated PostgreSQL and Redis containers and runs migrations and a real one-shot CLI worker. No running development stack is required.
+Run `uv run pytest -q tests/test_payments_integration.py` for P04 payment and acceptance races or `uv run pytest -q tests/test_orders_integration.py -k twenty` for the P03 race demonstration. Use `uv run pytest -q tests/test_actors_integration.py` for the P02 walkthrough, `uv run pytest -q tests/test_integration.py` for the P01 transaction demo or `uv run pytest -q -m "not integration"` for unit tests alone. Integration requires a working Docker daemon and permission to start Testcontainers. It starts isolated PostgreSQL and Redis containers and runs migrations and a real one-shot CLI worker. No running development stack is required.
 
 The enqueue helper flushes pending ORM changes and passes the same Psycopg async connection to Procrastinate. The session owns commit, rollback and close. The integration test checks visibility from another session before and after commit, forces rollback, triggers a queue lock conflict and verifies the worker changed the committed row. The test table and job live only in the test suite.

@@ -19,3 +19,10 @@ async def run_cli(*args, stdin=None):
         if process.returncode is None:
             process.kill()
             await process.wait()
+
+
+def headers(actor, key=None):
+    result = {"Authorization": "Bearer " + actor["token"]}
+    if key is not None:
+        result["Idempotency-Key"] = key
+    return result

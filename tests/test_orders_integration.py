@@ -3,67 +3,19 @@ import json
 from datetime import datetime
 from uuid import UUID, uuid4
 
-import httpx
 import pytest
-import pytest_asyncio
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 
-from app.api import create_app
-from app.core.config import APISettings
 from app.modules.actors.models import Actor
 from app.modules.orders.domain import transition
 from app.modules.orders.models import Order, OrderEvent, OrderIdempotency, OrderStatus
 from app.modules.orders.schemas import OrderCreate
 from app.modules.orders.service import create_order
-from tests.helpers import run_cli
+from tests.helpers import headers
 
 pytestmark = pytest.mark.integration
 URL = "/api/orders"
-BATCH = {
-    "riders": 2,
-    "customers": 2,
-    "restaurants": 2,
-    "near": {"lat": 13.0827, "lng": 80.2707},
-    "rider_capacity": 2,
-}
-
-
-@pytest_asyncio.fixture(scope="module", loop_scope="module")
-async def migrated(isolated_services):
-    await run_cli("alembic", "upgrade", "0001_actors")
-    admin = json.loads(await run_cli("app.modules.actors.cli", "create-admin"))
-    await run_cli("alembic", "upgrade", "head")
-    await run_cli("alembic", "check")
-    return admin
-
-
-@pytest.fixture
-async def api(migrated):
-    app = create_app(APISettings(enable_eval_routes=True))
-    async with (
-        app.router.lifespan_context(app),
-        httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://test"
-        ) as client,
-    ):
-        response = await client.post("/api/eval/actors", json=BATCH)
-        assert response.status_code == 200
-        actors = response.json()
-        actors["admin"] = migrated
-        payload = {
-            "restaurant_id": actors["restaurants"][0]["id"],
-            "delivery_location": {"lat": 13.09, "lng": 80.28},
-            "total": 250.25,
-        }
-        yield client, app.state.sessions, actors, payload
-
-
-def headers(actor, key=None):
-    result = {"Authorization": "Bearer " + actor["token"]}
-    if key is not None:
-        result["Idempotency-Key"] = key
-    return result
 
 
 async def counts(sessions):

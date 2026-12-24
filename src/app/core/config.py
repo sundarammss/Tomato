@@ -1,7 +1,7 @@
 from typing import Self
 from urllib.parse import unquote, urlsplit
 
-from pydantic import SecretStr, model_validator
+from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ArgumentError
@@ -45,6 +45,7 @@ class Settings(BaseSettings):
 class APISettings(Settings):
     jwt_secret: SecretStr
     payment_webhook_secret: SecretStr | None = None
+    payment_webhook_tolerance_seconds: int = Field(default=300, ge=0)
 
     @model_validator(mode="after")
     def independent_signing_key(self) -> Self:

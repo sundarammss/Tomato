@@ -16,6 +16,7 @@ async def test_public_endpoints_without_dependencies():
             redis_url="redis://localhost",
             jwt_secret="x" * 64,
             enable_eval_routes=False,
+            payment_webhook_secret=None,
         )
     )
     async with httpx.AsyncClient(
@@ -34,10 +35,24 @@ async def test_public_endpoints_without_dependencies():
             "/ready",
             "/api/orders",
             "/api/orders/{id}",
+            "/api/orders/{id}/status",
+            "/api/payments/webhook",
         }
         create = paths["/api/orders"]["post"]
         read = paths["/api/orders/{id}"]["get"]
         assert create["security"] == read["security"] == [{"HTTPBearer": []}]
+        assert paths["/api/orders/{id}/status"]["post"]["security"] == read["security"]
+        hook = paths["/api/payments/webhook"]["post"]
+        assert "security" not in hook
+        signature = hook["parameters"][0]
+        assert (signature["name"], signature["in"], signature["required"]) == (
+            "X-Signature",
+            "header",
+            True,
+        )
+        disabled = await client.post("/api/payments/webhook", content=b"invalid")
+        assert disabled.status_code == 503
+        assert disabled.json()["error"]["code"] == "PAYMENT_UNAVAILABLE"
         key = create["parameters"][0]
         assert (key["name"], key["in"], key["required"]) == (
             "Idempotency-Key",

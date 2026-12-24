@@ -1,5 +1,3 @@
-import json
-from decimal import Decimal
 from typing import Annotated
 from uuid import UUID
 
@@ -8,16 +6,11 @@ from fastapi.routing import APIRoute
 
 from app.core.errors import DomainError
 from app.core.http import ErrorResponse
+from app.core.money import DecimalRequest
 from app.modules.actors.auth import current_actor, require_roles
 from app.modules.actors.models import Actor, Role
 from app.modules.orders import service
-from app.modules.orders.schemas import OrderCreate, OrderResponse
-
-
-class OrderRequest(Request):
-    async def json(self):
-        # Parsing through a float first can round away a fraction of a paisa.
-        return json.loads(await self.body(), parse_float=Decimal)
+from app.modules.orders.schemas import OrderCreate, OrderResponse, StatusChange
 
 
 class OrderRoute(APIRoute):
@@ -25,7 +18,7 @@ class OrderRoute(APIRoute):
         handle = super().get_route_handler()
 
         async def handle_order(request: Request) -> Response:
-            return await handle(OrderRequest(request.scope, request.receive))
+            return await handle(DecimalRequest(request.scope, request.receive))
 
         return handle_order
 
@@ -76,4 +69,20 @@ async def get_order(
     """Read an order as the owner, its restaurant, its assigned rider or an admin."""
     async with request.app.state.sessions() as session:
         order = await service.read_order(session, actor, id)
+        return OrderResponse.from_order(order)
+
+
+@router.post(
+    "/{id}/status",
+    responses={403: {"model": ErrorResponse}, 409: {"model": ErrorResponse}},
+)
+async def change_status(
+    request: Request,
+    id: UUID,
+    payload: StatusChange,
+    actor: Annotated[Actor, Depends(current_actor)],
+) -> OrderResponse:
+    """Accept a paid order as its restaurant or cancel within the caller's allowed window."""
+    async with request.app.state.sessions.begin() as session:
+        order = await service.change_status(session, actor, id, payload.status)
         return OrderResponse.from_order(order)
