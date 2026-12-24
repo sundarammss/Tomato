@@ -1,46 +1,13 @@
-import asyncio
-import secrets
-import sys
-
 import httpx
 import pytest
 from procrastinate.exceptions import AlreadyEnqueued
 from sqlalchemy import text
-from testcontainers.community.postgres import PostgresContainer
-from testcontainers.community.redis import RedisContainer
 
-from app.main import app
+from app.api import create_app
+from app.core.config import APISettings
+from tests.helpers import run_cli
 
 pytestmark = pytest.mark.integration
-
-
-@pytest.fixture
-def isolated_services(monkeypatch):
-    password = secrets.token_hex(16)
-    with (
-        PostgresContainer(
-            "postgres:17-alpine", username="probe", password=password, dbname="probe"
-        ) as pg,
-        RedisContainer("redis:7.4-alpine", password=password) as redis,
-    ):
-        monkeypatch.setenv("DATABASE_URL", pg.get_connection_url(driver="psycopg"))
-        monkeypatch.setenv("QUEUE_DATABASE_URL", pg.get_connection_url(driver=None))
-        monkeypatch.setenv(
-            "REDIS_URL",
-            f"redis://:{password}@{redis.get_container_host_ip()}:{redis.get_exposed_port(6379)}/0",
-        )
-        yield
-
-
-async def run_cli(*args):
-    process = await asyncio.create_subprocess_exec(sys.executable, "-m", *args)
-    try:
-        async with asyncio.timeout(30):
-            assert await process.wait() == 0
-    finally:
-        if process.returncode is None:
-            process.kill()
-            await process.wait()
 
 
 async def visible(session, probe_id, job_id):
@@ -59,6 +26,7 @@ async def test_atomic_enqueue_and_worker(isolated_services):
     from app.infrastructure.queue import enqueue
     from tests.worker import Probe, process
 
+    app = create_app(APISettings())
     async with (
         app.router.lifespan_context(app),
         httpx.AsyncClient(

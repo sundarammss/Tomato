@@ -1,5 +1,5 @@
 from typing import Self
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from pydantic import SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -39,4 +39,25 @@ class Settings(BaseSettings):
             )
         if redis.scheme not in {"redis", "rediss"} or not redis.hostname or port == 0:
             raise ValueError("REDIS_URL requires a Redis host and valid port")
+        return self
+
+
+class APISettings(Settings):
+    jwt_secret: SecretStr
+    payment_webhook_secret: SecretStr | None = None
+
+    @model_validator(mode="after")
+    def independent_signing_key(self) -> Self:
+        key = self.jwt_secret.get_secret_value()
+        database_password = make_url(self.database_url.get_secret_value()).password
+        redis_password = urlsplit(self.redis_url.get_secret_value()).password
+        if (
+            len(key.strip().encode()) < 32
+            or key == database_password
+            or key == unquote(redis_password or "")
+            or self.jwt_secret == self.payment_webhook_secret
+        ):
+            raise ValueError(
+                "JWT_SECRET must be an independent key of at least 32 bytes"
+            )
         return self

@@ -5,25 +5,31 @@ import structlog
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel
 from starlette.exceptions import HTTPException
 
 log = structlog.get_logger()
 
 
+class ErrorDetail(BaseModel):
+    code: str
+    message: str
+    request_id: str
+
+
+class ErrorResponse(BaseModel):
+    error: ErrorDetail
+
+
 def error_response(
     request: Request, status: int, code: str, message: str, headers=None
 ) -> JSONResponse:
-    return JSONResponse(
-        {
-            "error": {
-                "code": code,
-                "message": message,
-                "request_id": request.state.request_id,
-            }
-        },
-        status_code=status,
-        headers=headers,
+    body = ErrorResponse(
+        error=ErrorDetail(
+            code=code, message=message, request_id=request.state.request_id
+        )
     )
+    return JSONResponse(body.model_dump(), status_code=status, headers=headers)
 
 
 def install_http_handlers(app: FastAPI) -> None:

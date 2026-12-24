@@ -1,6 +1,6 @@
 # Tomato
 
-Tomato is a real-time food delivery backend. P01 provides a FastAPI service, a separate Procrastinate worker, PostgreSQL 17 and Redis 7.4. The public API currently exposes health checks and documentation. See [phase evidence](docs/progress.md).
+Tomato is a real-time food delivery backend. FastAPI and a separate Procrastinate worker share PostgreSQL 17 and Redis 7.4. P02 adds authenticated actors and an optional evaluation endpoint to the health checks and documentation. See [phase evidence](docs/progress.md).
 
 ## First run
 
@@ -9,7 +9,8 @@ Use Python 3.12, uv, Docker with Compose, and OpenSSL. Run from the repository r
 ```bash
 uv sync --locked
 if [ ! -e .env ]; then
-  (umask 077 && sed "s/^POSTGRES_PASSWORD=$/POSTGRES_PASSWORD=$(openssl rand -hex 24)/" .env.example > .env)
+  (umask 077 && sed -e "s/^POSTGRES_PASSWORD=$/POSTGRES_PASSWORD=$(openssl rand -hex 24)/" \
+    -e "s/^JWT_SECRET=$/JWT_SECRET=$(openssl rand -hex 32)/" .env.example > .env)
 fi
 docker compose up -d --wait
 docker compose run --rm api uv run --locked --no-dev alembic upgrade head
@@ -31,7 +32,56 @@ uv run uvicorn app.main:app --host 127.0.0.1 --port 8000 --no-access-log
 uv run procrastinate --app=app.infrastructure.queue.app worker
 ```
 
-The local URLs in `.env.example` expand the PostgreSQL variables and use `localhost`. Compose supplies `postgres` and `redis` as hostnames inside containers. `DATABASE_URL` uses `postgresql+psycopg://` and `QUEUE_DATABASE_URL` uses `postgresql://`. The rest of both URLs must match. Keep passwords URL-safe. Evaluation routes are disabled by default and arrive in P02.
+The local URLs in `.env.example` expand the PostgreSQL variables and use `localhost`. Compose supplies `postgres` and `redis` as hostnames inside containers. `DATABASE_URL` uses `postgresql+psycopg://` and `QUEUE_DATABASE_URL` uses `postgresql://`. The rest of both URLs must match. Keep passwords URL-safe. Keep `ENABLE_EVAL_ROUTES=false` outside isolated evaluation environments.
+
+## Upgrade from P01
+
+Preserve your PostgreSQL password and existing queue schema. Add a separate signing key if missing, apply the actor migration, then recreate the Python services to pick up the new code and settings.
+
+```bash
+if ! grep -q '^JWT_SECRET=' .env; then
+  printf '\nJWT_SECRET=%s\n' "$(openssl rand -hex 32)" >> .env
+fi
+docker compose up -d --wait
+uv run alembic upgrade head
+docker compose --profile app up -d --force-recreate --no-deps api worker
+```
+
+The API and provisioning CLI require an independent `JWT_SECRET` of at least 32 bytes. Generate it randomly and keep it out of Git. Database, Redis and payment credentials must stay separate from the signing key.
+
+## Evaluation actors
+
+The endpoint is public when enabled. Run the following against an initialized local stack. This example stores the bearer tokens in a private temporary directory and prints only the group counts.
+
+```bash
+ENABLE_EVAL_ROUTES=true docker compose --profile app up -d
+curl --retry 20 --retry-all-errors --retry-delay 2 -fsS http://127.0.0.1:8000/ready
+credentials=$(mktemp -d)
+batch='{"riders":2,"restaurants":1,"customers":1,"near":{"lat":13.0827,"lng":80.2707},"rider_capacity":2}'
+curl -fsS http://127.0.0.1:8000/api/eval/actors \
+  -H 'Content-Type: application/json' -d "$batch" -o "$credentials/actors.json"
+uv run python -c 'import json,sys; print({k:len(v) for k,v in json.load(sys.stdin).items()})' < "$credentials/actors.json"
+ENABLE_EVAL_ROUTES=false docker compose --profile app up -d
+```
+
+With host Uvicorn, set the flag before starting the process. With the flag off, the route is absent from OpenAPI and returns the standard 404. Disabling creation leaves existing credentials valid until expiration.
+
+- `POST /api/eval/actors` requires the five fields shown. Counts are integers from 0 to 500 per group. Capacity is an integer from 1 to 10. Finite latitude spans −90 to 90 and longitude −180 to 180. Invalid values, additional fields and attempted role selection return 422.
+- Success returns 200 with `riders`, `restaurants` and `customers` arrays. Each entry contains a string `id` and `token`. Riders also include `capacity`. Each request creates new actors in one transaction. Restaurants use the exact supplied pickup point. Each rider receives fixed slots numbered 1 through capacity and starts offline.
+- Send credentials as `Authorization: Bearer <JWT>`. The server accepts only HS256, requires a subject, role and expiration, then checks the stored actor. Tokens last one hour. Invalid credentials return 401 with a Bearer challenge. Valid credentials with a disallowed role or subject return 403. Protected business endpoints arrive in later phases.
+
+### Local credentials
+
+Only trusted local operators should run the CLI. These commands use the `batch` and private directory from the example above. They also work with the public hook disabled.
+
+```bash
+uv run python -m app.modules.actors.cli create-admin > "$credentials/admin.json"
+printf '%s' "$batch" | uv run python -m app.modules.actors.cli create-test-actors > "$credentials/test.json"
+actor_id=$(uv run python -c 'import json,sys; print(json.load(sys.stdin)["customers"][0]["id"])' < "$credentials/test.json")
+uv run python -m app.modules.actors.cli issue-token "$actor_id" > "$credentials/customer.json"
+```
+
+Admin creation and token reissue return `id` and `token`. Reissue reads the existing actor's role from PostgreSQL. Remove the private credential files after use.
 
 ## Verify the services
 
@@ -48,7 +98,7 @@ docker compose logs --tail 20 worker
 
 ## Schema changes
 
-Run `uv run alembic upgrade head` for application migrations and `uv run alembic check` to check for pending changes. P01 has no domain tables or application revisions. Alembic limits reflection to registered application tables. Review explicit table removals when writing migrations.
+Run `uv run alembic upgrade head` for application migrations and `uv run alembic check` to check for pending changes. Revision `0001_actors` creates actors, restaurants, riders and rider slots. Alembic limits reflection to registered application tables. Review explicit table removals when writing migrations.
 
 For a **Procrastinate upgrade**, record the installed schema version (3.12.0 on this fresh install) and back up the database. Follow the [upstream migration procedure](https://github.com/procrastinate-org/procrastinate/blob/3.12.0/docs/howto/production/migrations.md). Stop all API and worker processes. With the target release installed locally, list the bundled SQL files.
 
@@ -74,6 +124,6 @@ uv run ruff format --check .
 uv run pytest -q
 ```
 
-Use `uv run pytest -q -m integration` for the transaction demo or `uv run pytest -q -m "not integration"` for unit tests alone. Integration requires a working Docker daemon and permission to start Testcontainers. It starts isolated PostgreSQL and Redis containers and runs migrations and a real one-shot CLI worker. No running development stack is required.
+Use `uv run pytest -q tests/test_actors_integration.py` for the P02 walkthrough, `uv run pytest -q tests/test_integration.py` for the P01 transaction demo or `uv run pytest -q -m "not integration"` for unit tests alone. Integration requires a working Docker daemon and permission to start Testcontainers. It starts isolated PostgreSQL and Redis containers and runs migrations and a real one-shot CLI worker. No running development stack is required.
 
 The enqueue helper flushes pending ORM changes and passes the same Psycopg async connection to Procrastinate. The session owns commit, rollback and close. The integration test checks visibility from another session before and after commit, forces rollback, triggers a queue lock conflict and verifies the worker changed the committed row. The test table and job live only in the test suite.

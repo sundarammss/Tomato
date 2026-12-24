@@ -2,11 +2,22 @@ import httpx
 import pytest
 from fastapi import FastAPI
 
+from app.api import create_app
+from app.core.config import APISettings
 from app.core.http import install_http_handlers
-from app.main import app
 
 
 async def test_public_endpoints_without_dependencies():
+    app = create_app(
+        APISettings(
+            _env_file=None,
+            database_url="postgresql+psycopg://user:test@localhost/db",
+            queue_database_url="postgresql://user:test@localhost/db",
+            redis_url="redis://localhost",
+            jwt_secret="x" * 64,
+            enable_eval_routes=False,
+        )
+    )
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as client:
@@ -20,7 +31,7 @@ async def test_public_endpoints_without_dependencies():
         assert set(spec.json()["paths"]) == {"/health", "/ready"}
         assert health.headers["x-request-id"] != docs.headers["x-request-id"]
 
-        missing = await client.get("/api/eval/actors")
+        missing = await client.post("/api/eval/actors")
         assert missing.status_code == 404
         assert missing.json() == {
             "error": {

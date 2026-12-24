@@ -3,7 +3,7 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from app.core.config import Settings
+from app.core.config import APISettings, Settings
 
 DSN = "postgresql://tomato:secret@postgres:5432/tomato"
 ENV = {
@@ -73,3 +73,20 @@ def test_local_template_requires_password(tmp_path, monkeypatch):
     )
     assert settings.redis_url.get_secret_value() == "redis://localhost:6379/0"
     assert not settings.enable_eval_routes
+
+
+@pytest.mark.parametrize(
+    "secret", [None, "", "short", " " * 32, "p" * 40, "w" * 40, "r" * 40]
+)
+def test_api_requires_independent_jwt_secret(monkeypatch, secret):
+    monkeypatch.delenv("JWT_SECRET", raising=False)
+    monkeypatch.setenv("PAYMENT_WEBHOOK_SECRET", "w" * 40)
+    for key, value in ENV.items():
+        monkeypatch.setenv(key, value.replace("secret", "p" * 40))
+    monkeypatch.setenv("REDIS_URL", f"redis://:{'r' * 40}@redis:6379/0")
+    if secret is not None:
+        monkeypatch.setenv("JWT_SECRET", secret)
+    with pytest.raises(ValidationError) as error:
+        APISettings(_env_file=None)
+    assert "p" * 40 not in str(error.value)
+    assert "w" * 40 not in str(error.value)

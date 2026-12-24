@@ -1,0 +1,82 @@
+from datetime import UTC, datetime, timedelta
+from typing import Annotated
+from uuid import UUID, uuid4
+
+import jwt
+from fastapi import Depends, HTTPException, Request
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from pydantic import SecretStr
+
+from app.modules.actors.models import Actor, Role
+
+ALGORITHM = "HS256"
+TOKEN_LIFETIME = timedelta(hours=1)
+bearer = HTTPBearer(auto_error=False)
+
+
+def issue_token(actor: Actor, key: SecretStr) -> str:
+    now = datetime.now(UTC)
+    return jwt.encode(
+        {
+            "sub": str(actor.id),
+            "role": actor.role.value,
+            "iat": now,
+            "exp": now + TOKEN_LIFETIME,
+            "jti": str(uuid4()),
+        },
+        key.get_secret_value(),
+        algorithm=ALGORITHM,
+    )
+
+
+def decode_token(token: str, key: SecretStr) -> tuple[UUID, Role]:
+    try:
+        claims = jwt.decode(
+            token,
+            key.get_secret_value(),
+            algorithms=[ALGORITHM],
+            options={"require": ["sub", "role", "exp"]},
+        )
+        subject = UUID(claims["sub"])
+        if str(subject) != claims["sub"] or type(claims["exp"]) is not int:
+            raise ValueError("Invalid claim format")
+        return subject, Role(claims["role"])
+    except (jwt.InvalidTokenError, ValueError, TypeError, OverflowError):
+        raise jwt.InvalidTokenError("Invalid credentials") from None
+
+
+def unauthorized() -> HTTPException:
+    return HTTPException(status_code=401, headers={"WWW-Authenticate": "Bearer"})
+
+
+async def current_actor(
+    request: Request,
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
+) -> Actor:
+    if credentials is None or len(request.headers.getlist("authorization")) != 1:
+        raise unauthorized()
+    state = request.app.state
+    try:
+        subject, role = decode_token(credentials.credentials, state.settings.jwt_secret)
+    except jwt.InvalidTokenError:
+        raise unauthorized() from None
+
+    async with state.sessions() as session:
+        actor = await session.get(Actor, subject)
+    if actor is None or actor.role != role:
+        raise unauthorized()
+    return actor
+
+
+def require_roles(*allowed: Role):
+    async def authorize(actor: Annotated[Actor, Depends(current_actor)]) -> Actor:
+        if actor.role not in allowed:
+            raise HTTPException(status_code=403)
+        return actor
+
+    return authorize
+
+
+def require_self(actor: Actor, actor_id: UUID) -> None:
+    if actor.id != actor_id:
+        raise HTTPException(status_code=403)
