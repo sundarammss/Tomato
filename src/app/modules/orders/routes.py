@@ -74,7 +74,7 @@ async def get_order(
 
 @router.post(
     "/{id}/status",
-    responses={403: {"model": ErrorResponse}, 409: {"model": ErrorResponse}},
+    responses={code: {"model": ErrorResponse} for code in (403, 409, 503)},
 )
 async def change_status(
     request: Request,
@@ -82,7 +82,9 @@ async def change_status(
     payload: StatusChange,
     actor: Annotated[Actor, Depends(current_actor)],
 ) -> OrderResponse:
-    """Accept a paid order as its restaurant or cancel within the caller's allowed window."""
+    """Accept a paid order, mark it READY or cancel within the allowed window."""
     async with request.app.state.sessions.begin() as session:
-        order = await service.change_status(session, actor, id, payload.status)
+        order = await service.change_status(
+            session, actor, id, payload.status, request.app.state.queue
+        )
         return OrderResponse.from_order(order)

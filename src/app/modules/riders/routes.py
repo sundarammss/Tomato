@@ -1,0 +1,54 @@
+from typing import Annotated
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, Request
+
+from app.core.http import ErrorResponse
+from app.modules.actors.auth import require_roles, require_self
+from app.modules.actors.models import Actor, Role
+from app.modules.dispatch.offers import pending_offers
+from app.modules.riders.presence import update_location
+from app.modules.riders.schemas import (
+    LocationResult,
+    OffersResponse,
+    OfferSummary,
+    RiderLocation,
+)
+
+router = APIRouter(
+    prefix="/api/riders",
+    tags=["Riders"],
+    responses={code: {"model": ErrorResponse} for code in (401, 403, 422, 503)},
+)
+
+
+@router.post("/{id}/location")
+async def ping(
+    request: Request,
+    id: UUID,
+    payload: RiderLocation,
+    actor: Annotated[Actor, Depends(require_roles(Role.RIDER))],
+) -> LocationResult:
+    """Send a location every five seconds. Superseded or expired pings are ignored."""
+    require_self(actor, id)
+    updated = await update_location(
+        request.app.state.redis, actor.id, payload, request.state.received_us
+    )
+    return LocationResult(updated=updated)
+
+
+@router.get("/{id}/offers")
+async def offers(
+    request: Request,
+    id: UUID,
+    actor: Annotated[Actor, Depends(require_roles(Role.RIDER))],
+) -> OffersResponse:
+    """List only this rider's unexpired pending offers."""
+    require_self(actor, id)
+    async with request.app.state.sessions() as session:
+        rows = await pending_offers(session, actor.id)
+        return OffersResponse(
+            offers=[
+                OfferSummary(offer_id=row.id, order_id=row.order_id) for row in rows
+            ]
+        )

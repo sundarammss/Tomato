@@ -1,3 +1,4 @@
+import time
 from http import HTTPStatus
 from uuid import uuid4
 
@@ -37,6 +38,7 @@ def error_response(
 def install_http_handlers(app: FastAPI) -> None:
     @app.middleware("http")
     async def request_context(request: Request, call_next):
+        request.state.received_us = time.time_ns() // 1000
         request_id = uuid4().hex
         request.state.request_id = request_id
         with structlog.contextvars.bound_contextvars(request_id=request_id):

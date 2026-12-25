@@ -42,9 +42,14 @@ def transition(order: Order, actor: Actor, target: OrderStatus) -> None:
         raise DomainError(403, "FORBIDDEN", "This actor cannot change the order.")
     if not valid:
         raise DomainError(409, "INVALID_TRANSITION", "Order cannot enter that state.")
-    if target == OrderStatus.ACCEPTED and order.payment_status != PaymentStatus.PAID:
+    if (
+        target in {OrderStatus.ACCEPTED, OrderStatus.READY}
+        and order.payment_status != PaymentStatus.PAID
+    ):
         raise DomainError(
-            409, "PAYMENT_REQUIRED", "Order must be paid before acceptance."
+            409,
+            "PAYMENT_REQUIRED",
+            "Order must be paid before acceptance or preparation.",
         )
 
     now = datetime.now(UTC)

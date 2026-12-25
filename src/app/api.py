@@ -12,6 +12,7 @@ from app.modules import health
 from app.modules.actors import routes as actors
 from app.modules.orders import routes as orders
 from app.modules.payments import routes as payments
+from app.modules.riders import routes as riders
 from app.workers import create_queue
 
 log = structlog.get_logger()
@@ -42,6 +43,7 @@ def create_app(settings: APISettings) -> FastAPI:
     app.include_router(health.router)
     app.include_router(orders.router)
     app.include_router(payments.router)
+    app.include_router(riders.router)
     if settings.enable_eval_routes:
         app.include_router(actors.router)
     return app

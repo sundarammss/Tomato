@@ -1,9 +1,5 @@
 import asyncio
-import hashlib
-import hmac
 import json
-import os
-import time
 from uuid import UUID, uuid4
 
 import pytest
@@ -14,52 +10,9 @@ from app.modules.orders.models import Order, OrderEvent
 from app.modules.payments.models import PaymentEvent
 from app.modules.payments.schemas import PaymentNotification
 from app.modules.payments.service import record_payment
-from tests.helpers import headers
+from tests.helpers import HOOK, headers, payment, place, send, signed, status
 
 pytestmark = pytest.mark.integration
-HOOK = "/api/payments/webhook"
-
-
-async def place(api):
-    client, _, actors, payload = api
-    response = await client.post(
-        "/api/orders",
-        json=payload,
-        headers=headers(actors["customers"][0], str(uuid4())),
-    )
-    assert response.status_code == 201
-    return response.json()
-
-
-def payment(order, event_id=None):
-    return {
-        "id": event_id or str(uuid4()),
-        "type": "payment.succeeded",
-        "data": {"order_id": order["id"], "amount": order["total"]},
-    }
-
-
-def signed(body, offset=0):
-    stamp = str(int(time.time()) + offset)
-    digest = hmac.new(
-        os.environ["PAYMENT_WEBHOOK_SECRET"].encode(),
-        stamp.encode() + b"." + body,
-        hashlib.sha256,
-    ).hexdigest()
-    return {"X-Signature": f"t={stamp},v1={digest}", "Content-Type": "application/json"}
-
-
-async def send(client, event, offset=0):
-    body = json.dumps(event).encode()
-    return await client.post(HOOK, content=body, headers=signed(body, offset))
-
-
-async def status(client, order, actor, target, **extra):
-    return await client.post(
-        f"/api/orders/{order['id']}/status",
-        headers=headers(actor) if actor else {},
-        json={"status": target, **extra},
-    )
 
 
 async def snapshot(sessions, order):
@@ -111,7 +64,7 @@ async def test_signed_payment_unlocks_acceptance(api):
     accepted = await status(client, order, restaurant, "ACCEPTED")
     assert accepted.status_code == 200
     assert accepted.json()["status"] == "ACCEPTED"
-    for target in ["PLACED", "READY", "PICKED_UP", "DELIVERED"]:
+    for target in ["PLACED", "PICKED_UP", "DELIVERED"]:
         assert (await status(client, order, restaurant, target)).status_code == 409
     assert (await status(client, order, restaurant, "accepted")).status_code == 422
     assert (

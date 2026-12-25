@@ -2,12 +2,18 @@ import hashlib
 import json
 from uuid import UUID, uuid4
 
+import procrastinate
+import structlog
+from procrastinate.exceptions import ProcrastinateException
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import DomainError
 from app.modules.actors.models import Actor, Restaurant
+from app.modules.dispatch.jobs import schedule_dispatch
+from app.modules.dispatch.models import OfferState
+from app.modules.dispatch.offers import lock_pending
 from app.modules.orders.domain import can_read, transition
 from app.modules.orders.models import (
     Order,
@@ -17,6 +23,8 @@ from app.modules.orders.models import (
     PaymentStatus,
 )
 from app.modules.orders.schemas import OrderCreate
+
+log = structlog.get_logger()
 
 
 def fingerprint(payload: OrderCreate) -> str:
@@ -91,9 +99,13 @@ async def lock_order(session: AsyncSession, order_id: UUID) -> Order:
 
 
 async def change_status(
-    session: AsyncSession, actor: Actor, order_id: UUID, target: OrderStatus
+    session: AsyncSession,
+    actor: Actor,
+    order_id: UUID,
+    target: OrderStatus,
+    queue: procrastinate.App,
 ) -> Order:
-    if target not in {OrderStatus.ACCEPTED, OrderStatus.CANCELLED}:
+    if target not in {OrderStatus.ACCEPTED, OrderStatus.READY, OrderStatus.CANCELLED}:
         raise DomainError(
             409, "INVALID_TRANSITION", "That status change is unavailable."
         )
@@ -110,4 +122,16 @@ async def change_status(
         if changed_by == actor.id:
             return order
     transition(order, actor, target)
+    if target == OrderStatus.READY:
+        try:
+            await schedule_dispatch(session, queue, order.id)
+        except ProcrastinateException as exc:
+            log.warning("dispatch_enqueue_failed", error_type=type(exc).__name__)
+            raise DomainError(
+                503, "DISPATCH_UNAVAILABLE", "Could not queue dispatch. Retry shortly."
+            ) from None
+    elif target == OrderStatus.CANCELLED:
+        offer = await lock_pending(session, order.id)
+        if offer is not None:
+            offer.state = OfferState.CANCELLED
     return order

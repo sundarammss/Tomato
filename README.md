@@ -1,6 +1,6 @@
 # Tomato
 
-Tomato is a real-time food delivery backend. FastAPI and a separate Procrastinate worker share PostgreSQL 17 and Redis 7.4. Customers can create orders, retry safely and read their orders. Signed payments unlock restaurant acceptance. Authorized actors can cancel within their allowed window. The optional evaluation endpoint provisions test actors. See [phase evidence](docs/progress.md).
+Tomato is a real-time food delivery backend. FastAPI and a separate Procrastinate worker share PostgreSQL 17 and Redis 7.4. Customers can create orders, retry safely and read their orders. Signed payments unlock restaurant acceptance. Authorized actors can cancel within their allowed window. When restaurants mark orders READY, a worker offers them to nearby available riders. The optional evaluation endpoint provisions test actors. See [phase evidence](docs/progress.md).
 
 ## First run
 
@@ -52,6 +52,8 @@ docker compose --profile app up -d --force-recreate --no-deps api worker
 ```
 
 The API and provisioning CLI require an independent `JWT_SECRET` of at least 32 bytes. Generate it randomly and keep it out of Git. Database, Redis and payment credentials must stay separate from the signing key.
+
+For P04 and P05 installations use the [dispatch upgrade instructions](#ready-and-rider-offers).
 
 ## Evaluation actors
 
@@ -165,7 +167,88 @@ PYTHON
 - **Validation** — Use `payment.succeeded`, an event ID of 1–255 visible ASCII characters without spaces, the order UUID and the exact numeric INR total. Unknown orders return 404. Invalid fields, duplicate properties and mismatched amounts return 422. A rejected event leaves its ID free for correction.
 - **Retries** — Success returns 200 with `{"received":true}`. Re-signing the same logical event with a fresh timestamp is safe. Reusing its ID with different payment data returns 409. Another valid ID is recorded without applying payment twice. Payment sets `PAID` and leaves the order status unchanged. Payments arriving after cancellation are flagged for manual review. There is no automatic refund.
 - **Status** — `POST /api/orders/{id}/status` requires a bearer token and accepts only the `status` field. The owning restaurant can send `{"status":"ACCEPTED"}` for a paid PLACED order. For `{"status":"CANCELLED"}`, the owning customer may cancel while PLACED and the owning restaurant or admin may cancel through READY. Success and same-actor retries of the current change return 200 with the order.
-- Invalid credentials return 401, unauthorized actors 403, missing orders 404 and invalid fields 422. Unpaid acceptance returns 409 with `PAYMENT_REQUIRED`. Invalid steps and currently unavailable changes including READY and rider actions return 409 with `INVALID_TRANSITION`.
+- Invalid credentials return 401, unauthorized actors 403, missing orders 404 and invalid fields 422. Unpaid acceptance returns 409 with `PAYMENT_REQUIRED`. Invalid steps and unavailable rider order transitions return 409 with `INVALID_TRANSITION`.
+
+## Rider location and candidate lookup
+
+Use the private file from [Evaluation actors](#evaluation-actors) in the same shell. This sends a single ping for the first rider. A rider client sends a fresh point every five seconds.
+
+```bash
+uv run python - "$credentials/actors.json" <<'PYTHON'
+import json, sys
+import httpx
+
+with open(sys.argv[1]) as source:
+    rider = json.load(source)["riders"][0]
+response = httpx.post(
+    f"http://127.0.0.1:8000/api/riders/{rider['id']}/location",
+    headers={"Authorization": "Bearer " + rider["token"]},
+    json={"lat": 13.0827, "lng": 80.2707},
+)
+print(response.raise_for_status().json())
+PYTHON
+```
+
+- `POST /api/riders/{id}/location` requires that rider's JWT. Send only finite JSON numbers `lat` and `lng`. The [Redis GEO range](https://redis.io/docs/latest/commands/geoadd/) is −85.05112878 to 85.05112878 for latitude and −180 to 180 for longitude. The evaluation and delivery coordinate ranges stay unchanged. Pickup points outside GEO coverage yield no candidates.
+- A successful write returns 200 with `{"updated":true}`. The API stamps requests on receipt. An older, equal-timestamp or already expired update returns 200 with `{"updated":false}` and leaves the location and expiry unchanged. A new ping renews the rider's 60-second window from receipt. Keep the API and Redis clocks synchronized.
+- Invalid credentials return 401, a different rider or role returns 403, and invalid fields return 422. On 503 `RIDER_PRESENCE_UNAVAILABLE`, retry with the latest coordinates. Candidate lookup also fails closed during a Redis outage.
+- The internal `app.modules.riders.service.find_candidates` searches from restaurant pickup within 5 km by default. It checks PostgreSQL capacity and Redis freshness, skips riders who moved during the check, and orders equal distances by rider UUID. A GEO entry can remain after expiry until a lookup removes it. Only fresh records qualify. Lookup makes no reservations and has no public endpoint.
+
+Run `uv run pytest -q tests/test_riders_integration.py -k coordinate_order` for a short demonstration with real services. For expiry, races, capacity and outages run `uv run pytest -q tests/test_riders_integration.py`. The expiry test waits one full minute.
+
+## READY and rider offers
+
+For an initialized P04 or P05 stack, keep the existing queue schema. Run the following from the repository root. The API and worker need the same updated code.
+
+```bash
+docker compose up -d --wait
+uv run alembic upgrade head
+docker compose --profile app up -d --force-recreate --no-deps api worker
+```
+
+The owning restaurant sends `{"status":"READY"}` to `POST /api/orders/{id}/status` for a paid ACCEPTED order. The response is the usual order with `rider_id` still null. READY, its history entry and the dispatch job commit together. A queue failure rolls back the change and returns 503 `DISPATCH_UNAVAILABLE`. A same-actor retry of READY returns 200 without scheduling extra work.
+
+Run `uv run pytest -q -s tests/test_dispatch_integration.py -k real_expiry` for an isolated walkthrough. It starts the worker after READY, introduces riders, races duplicate jobs and waits for a real 30-second deadline. The test prints measured latencies.
+
+To try the running API, first complete [Pay and accept an order](#pay-and-accept-an-order) with a fresh batch of actors. Use the same shell and an isolated pickup area with no other online riders.
+
+```bash
+uv run python - "$credentials/actors.json" <<'PYTHON'
+import json, sys, time
+from pathlib import Path
+import httpx
+
+actors = json.loads(Path(sys.argv[1]).read_text())
+order = json.loads(Path(sys.argv[1] + ".order").read_text())
+near, far = actors["riders"][:2]
+def auth(actor):
+    return {"Authorization": "Bearer " + actor["token"]}
+
+with httpx.Client(base_url="http://127.0.0.1:8000") as client:
+    def ping_both():
+        for rider, lat in [(near, 13.0837), (far, 13.0927)]:
+            client.post(f"/api/riders/{rider['id']}/location", headers=auth(rider),
+                        json={"lat": lat, "lng": 80.2707}).raise_for_status()
+
+    ping_both()
+    client.post(f"/api/orders/{order['id']}/status", json={"status": "READY"},
+                headers=auth(actors["restaurants"][0])).raise_for_status()
+    for second in range(40):
+        if second and second % 5 == 0:
+            ping_both()
+        for rider in (near, far):
+            result = client.get(f"/api/riders/{rider['id']}/offers",
+                                headers=auth(rider)).raise_for_status().json()
+            if result["offers"]:
+                print(second, rider["id"], result)
+        time.sleep(1)
+PYTHON
+```
+
+- `GET /api/riders/{id}/offers` requires the matching rider JWT. It returns 200 with `{"offers":[{"offer_id":"…","order_id":"…"}]}` or `{"offers":[]}`. The database clock filters expired offers even if the worker is down. Missing credentials return 401, the wrong role or rider returns 403, and invalid UUIDs return 422.
+- The worker reserves a numbered slot for 30 seconds. A pending offer grants no order read access. On timeout, the worker tries an untried rider first. If nobody qualifies it waits 250 ms, then 500 ms, then at most one second between scheduled attempts. A new round can reuse riders after exhausting the current round. Restaurant or admin cancellation releases a pending slot immediately. Cancel the demo order with `{"status":"CANCELLED"}` to stop retries.
+- Workers poll for due jobs every 200 ms, use four concurrent jobs by default and retry failures with increasing delays. Every five seconds a periodic task checks [stalled jobs](https://procrastinate.readthedocs.io/en/stable/howto/production/retry_stalled_jobs.html), missing dispatch work and overdue offers. Heartbeats run every three seconds with a 15-second stall threshold. Queueing locks coalesce pending repairs. See [measured results](docs/progress.md#p06--ready-offers-expiry-and-worker-recovery).
+- Offer acceptance, pickup and delivery are outside P06. The only rider endpoints currently available are location and offer listing.
 
 ## Verify the services
 
@@ -182,7 +265,7 @@ docker compose logs --tail 20 worker
 
 ## Schema changes
 
-Run `uv run alembic upgrade head` for application migrations and `uv run alembic check` to check for pending changes. Revision `0001_actors` creates actors, restaurants, riders and rider slots. Revision `0002_orders` adds orders, history and customer-scoped idempotency keys. Revision `0003_payment_events` adds provider receipts and limits each order to one applied payment. Alembic limits reflection to registered application tables. Review explicit table removals when writing migrations.
+Run `uv run alembic upgrade head` for application migrations and `uv run alembic check` to check for pending changes. Revision `0001_actors` creates actors, restaurants, riders and rider slots. Revision `0002_orders` adds orders, history and customer-scoped idempotency keys. Revision `0003_payment_events` adds provider receipts and limits each order to one applied payment. Revision `0004_offers` adds offer history and exclusive order and rider slot reservations. Alembic limits reflection to registered application tables. Review explicit table removals when writing migrations.
 
 For a **Procrastinate upgrade**, record the installed schema version (3.12.0 on this fresh install) and back up the database. Follow the [upstream migration procedure](https://github.com/procrastinate-org/procrastinate/blob/3.12.0/docs/howto/production/migrations.md). Stop all API and worker processes. With the target release installed locally, list the bundled SQL files.
 

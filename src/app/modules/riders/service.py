@@ -1,0 +1,130 @@
+from collections.abc import Collection
+from dataclasses import dataclass
+from itertools import batched
+from math import isfinite
+from uuid import UUID
+
+from redis.asyncio import Redis
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.modules.actors.models import Actor, Restaurant, Rider, RiderSlot, Role
+from app.modules.dispatch.models import HELD, Offer
+from app.modules.orders.models import Order, OrderStatus
+from app.modules.riders.presence import GEO_KEY, fresh_members, redis_operation
+from app.modules.riders.schemas import MAX_LATITUDE
+
+DEFAULT_RADIUS_KM = 5.0
+PAGE_SIZE = 16
+
+
+@dataclass(frozen=True)
+class Candidate:
+    rider_id: UUID
+    distance_km: float
+    geo_score: int
+
+
+async def available_riders(session: AsyncSession, ids: Collection[UUID]) -> set[UUID]:
+    """Count both held slots and assignments without a corresponding hold."""
+    held = (
+        select(func.count(Offer.id))
+        .where(Offer.rider_id == Rider.actor_id, Offer.state.in_(HELD))
+        .scalar_subquery()
+    )
+    assigned = (
+        select(func.count(Order.id))
+        .where(
+            Order.rider_id == Rider.actor_id,
+            ~select(Offer.id)
+            .where(
+                Offer.order_id == Order.id,
+                Offer.rider_id == Order.rider_id,
+                Offer.state.in_(HELD),
+            )
+            .exists(),
+            Order.status.not_in((OrderStatus.CANCELLED, OrderStatus.DELIVERED)),
+        )
+        .scalar_subquery()
+    )
+    query = (
+        select(Rider.actor_id)
+        .join(Actor, Actor.id == Rider.actor_id)
+        .join(RiderSlot, RiderSlot.rider_id == Rider.actor_id)
+        .where(
+            Actor.role == Role.RIDER,
+            Rider.actor_id.in_(ids),
+            RiderSlot.slot_number <= Rider.capacity,
+        )
+        .group_by(Rider.actor_id)
+        .having(func.count(RiderSlot.slot_number) > held + assigned)
+    )
+    return set(await session.scalars(query))
+
+
+async def find_candidates(
+    session: AsyncSession,
+    redis: Redis,
+    restaurant: Restaurant,
+    *,
+    radius_km: float = DEFAULT_RADIUS_KM,
+    limit: int = 10,
+    exclude: Collection[UUID] = (),
+) -> list[Candidate]:
+    """Find nearby riders with free capacity. This read never reserves a slot."""
+    if not isfinite(radius_km) or radius_km <= 0 or limit < 1:
+        raise ValueError("Radius and result limit must be positive and finite.")
+    if abs(restaurant.pickup_lat) > MAX_LATITUDE:
+        return []
+
+    count = max(PAGE_SIZE, limit)
+    while True:
+        async with redis_operation():
+            hits = await redis.geosearch(
+                GEO_KEY,
+                longitude=restaurant.pickup_lng,
+                latitude=restaurant.pickup_lat,
+                radius=radius_km,
+                unit="km",
+                sort="ASC",
+                count=count,
+                withdist=True,
+                withhash=True,
+            )
+        candidates = []
+        # Bound each SQL query and Redis script even when the radius is crowded.
+        for batch in batched(hits, 256):
+            scores = {}
+            distances = {}
+            for member, distance, score in batch:
+                try:
+                    name = (
+                        member.decode("ascii") if isinstance(member, bytes) else member
+                    )
+                    rider_id = UUID(name)
+                except ValueError:
+                    continue
+                if name != str(rider_id):
+                    continue
+                scores[rider_id] = score
+                distances[rider_id] = distance
+            if not scores:
+                continue
+            available = await available_riders(session, scores.keys())
+            fresh = await fresh_members(redis, scores)
+            candidates.extend(
+                Candidate(rider_id, distances[rider_id], scores[rider_id])
+                for rider_id in available & fresh
+                if rider_id not in exclude
+            )
+
+        candidates.sort(
+            key=lambda candidate: (candidate.distance_km, candidate.rider_id)
+        )
+        # GEOSEARCH COUNT has no offset. Grow the prefix until we also have
+        # every tie at the limit, or we have exhausted the radius.
+        if len(hits) < count or (
+            len(candidates) >= limit and candidates[limit - 1].distance_km < hits[-1][1]
+        ):
+            return candidates[:limit]
+        count *= 2

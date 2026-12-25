@@ -88,6 +88,10 @@ async def test_atomic_enqueue_and_worker(isolated_services):
             assert await visible(reader, 2, committed) == (True, "succeeded")
             assert await visible(reader, 1, rolled_back) == (None, None)
             assert (
-                await reader.scalar(text("SELECT count(*) FROM procrastinate_jobs"))
+                await reader.scalar(
+                    text(
+                        "SELECT count(*) FROM procrastinate_jobs WHERE queue_name = 'p01'"
+                    )
+                )
                 == 1
             )

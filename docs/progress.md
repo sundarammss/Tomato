@@ -154,6 +154,75 @@ The live HTTP rehearsal used two orders. Unpaid acceptance returned 409 and tamp
 
 ### Scope and next step
 
-No P04 checks remain failed or blocked. Existing stacks need the [upgrade steps](../README.md#upgrade-from-p01-p02-or-p03). A private webhook key is configured in the ignored local `.env`. Refunds remain manual. READY and rider actions are unavailable.
+No P04 checks remain failed or blocked. Existing stacks need the [upgrade steps](../README.md#upgrade-from-p01-p02-or-p03). A private webhook key is configured in the ignored local `.env`. Refunds remain manual. READY and rider order transitions are unavailable.
 
-**Next** — P05 covers rider presence and distance ordering. It has not started.
+## P05 · Rider location and nearest eligible candidates
+
+**PASS · 2026-12-24** — Known coordinates produced the expected order and each fresh ping renewed the online window.
+
+### Behavior and decisions
+
+- `POST /api/riders/{id}/location` requires a stored rider identity matching the URL. Only finite `lat` and `lng` within Redis GEO limits are accepted. The [README walkthrough](../README.md#rider-location-and-candidate-lookup) covers the request, the 200 response with `updated`, and 401, 403, 422 and retryable 503 errors.
+- The API records receipt time in microseconds before authentication. One Redis Lua script compares timestamps, writes GEO in longitude, latitude order and sets the precise location hash to expire 60 seconds from receipt. Equal, older and already expired updates cannot move the rider or extend presence. No location history goes to PostgreSQL.
+- Internal `find_candidates` uses [GEOSEARCH](https://redis.io/docs/latest/commands/geosearch/) from the restaurant with a default 5 km radius, ascending distances and position hashes. It expands the nearest results until enough riders qualify and all ties at the boundary are included. Equal distances use ascending rider UUID. A caller can exclude specific riders.
+- PostgreSQL verifies rider role, fixed slots and capacity. Each assigned nonterminal order consumes one slot. The existing schema already supplies these facts. No new migration, dependency or environment setting was needed. Tests seed assigned orders directly in isolated PostgreSQL because no assignment endpoint exists in P05.
+- After the capacity read, a second Redis script checks receipt age, expiry and whether the GEO position still matches the search. Stale members are removed in the same operation as the freshness check, so cleanup cannot delete a newly refreshed location. Redis errors stop lookup and produce a sanitized retryable failure.
+
+### Verification
+
+| Result | Check | Observed outcome |
+|---|---|---|
+| PASS | Before edits, `uv run pytest -q` | 135 passed in 73.71 s, including signed payment, conflicting and concurrent retries, rollback, cancellation and exactly one restaurant acceptance. |
+| PASS | `uv lock --check`, `uv run ruff check .`, `uv run ruff format --check .`, `git diff --check` | 96 packages resolved, 60 files formatted, no lint or whitespace findings. |
+| PASS | `uv run pytest -q` | 166 passed in 149.69 s, no skips. 129 unit and 37 integration cases including all P01–P04 regressions, PostgreSQL 17, Redis 7.4, migration checks and the real Procrastinate worker. |
+| PASS | `uv run pytest -q tests/test_riders_integration.py -k coordinate_order` | One passed in 13.79 s, nine deselected. Verified raw GEO coordinate order, movement, exclusions and riders just inside and outside 5 km. |
+| PASS | Isolated Compose rehearsal with runtime dependencies, tmpfs data and loopback HTTP | Readiness passed after startup, `alembic check` found no outstanding operations, cross-rider writes returned 403 and lookup followed movement. |
+
+The wall-clock test used the actual 60-second TTL. Both riders were eligible just before the first expiry. Only the rider refreshed after five seconds remained eligible after it. Lookup removed the stale GEO entry and a new ping immediately restored eligibility.
+
+Twenty synchronized updates retained the newest timestamp, coordinates and expiry. A delayed HTTP request could not overwrite the newer point. A rider reconnecting during lookup survived cleanup. A first page of 16 full riders and a first page of stale entries both exposed the next eligible rider. Another test checked 20 tied riders across pages.
+
+The live API accepted real rider pings. Internal distances changed from 1.1124 and 2.2246 km to 0.5561 and 1.1124 km, reversing the rider order. With only the temporary Redis container stopped, the endpoint returned 503 and the lookup raised the corresponding error. After restart, fresh pings reproduced both rankings. The temporary project was removed without touching shared data.
+
+### Scope and next step
+
+Location expiry is automatic. GEO cleanup is lazy in searched areas. The API and Redis clocks should be synchronized. Candidate lookup is a snapshot and reserves no capacity. P06 adds the reservation step.
+
+## P06 · READY, offers, expiry and worker recovery
+
+**PASS · 2026-12-25** — Durable READY, exclusive reservations and automatic reoffers passed with a real worker.
+
+### Behavior and decisions
+
+- The owning restaurant can move a paid ACCEPTED order to READY. The API locks the order and commits its transition, event and `tomato.dispatch` job using the same Psycopg connection. The P01 enqueue helper now accepts a queueing lock and schedule time. Its original import remains available. A failed enqueue rolls back all three changes. An identical READY retry by the same actor is safe.
+- Migration `0004_offers` adds attempt and round history. Each offer references an existing numbered rider slot. Partial unique indexes allow one PENDING or ACCEPTED hold per order and per slot. A separate unique index on orders with a non-null acceptance timestamp preserves the single historical winner rule after release. Uniqueness within a round prevents a second attempt with the same rider.
+- The worker searches outside row locks. It then locks the order, rider and slot in order, checks that no newer attempt or assignment won, rechecks available capacity and validates the searched position against fresh Redis presence. This final Redis call has a 250 ms budget with client retries disabled. Failed candidates release their locks before another candidate is tried. A reservation consumes capacity without setting `orders.rider_id`.
+- The PostgreSQL clock supplies the offer creation time and the 30-second deadline. The offer and its scheduled expiry job commit together. The job targets one ID and deadline. It rechecks after locking, reschedules early work and ignores obsolete work. Expiry releases the hold and queues the next attempt atomically. A rider already tried in this round only qualifies again after remaining candidates are exhausted. Empty searches schedule retries after 250 ms, 500 ms and then one second. No worker sleeps or holds a connection for the response window.
+- `GET /api/riders/{id}/offers` requires that rider's JWT and returns only unexpired pending offer and order IDs. A pending offer grants no order access. Restaurant or admin cancellation invalidates the pending offer in the order transaction. A queued timer for a cancelled offer can finish harmlessly.
+- The API and worker register the same tasks. The CLI worker owns its SQLAlchemy and Redis pools, opens independent sessions per job and defaults to four concurrent jobs with 200 ms polling. Exceptions use bounded retries. Every five seconds a periodic task checks stalled jobs and up to 100 stranded orders and 100 overdue offers. Heartbeats run every three seconds with a 15-second threshold. Queueing locks deduplicate pending repairs. Savepoints isolate duplicate queue inserts during repair and retries. See the [upgrade and walkthrough](../README.md#ready-and-rider-offers).
+
+### Verification
+
+| Result | Check | Observed outcome |
+|---|---|---|
+| PASS | Before edits, `uv run pytest -q tests/test_riders.py tests/test_riders_integration.py` | All 31 P05 checks passed in 79.62 s including movement, capacity, the full 60-second presence window, renewal, concurrent writes and outage handling. |
+| PASS | `uv run pytest -q tests/test_dispatch_integration.py -k "not real_expiry" --tb=short --show-capture=no` | Seven passed in 19.70 s, one deselected. Includes queue conflict rollback, duplicate and early expiry, concurrent reservations, rechecks, repair and database constraints. |
+| PASS | `uv lock --check`, `uv run ruff check .`, `uv run ruff format --check .`, `git diff --check` | 96 packages resolved, 71 formatted files, no lint or whitespace findings. No dependency or configuration additions. |
+| PASS | `uv run pytest -q --tb=short --show-capture=no` | 185 passed in 194.94 s, no skips. 140 unit and 45 integration cases covered all previous phases, migrations up/down/up, queue preservation, real workers, the 30-second deadline and 60-second rider expiry. |
+| PASS | Isolated Compose rehearsal | Runtime-only API and worker, PostgreSQL 17 and Redis 7.4 started with tmpfs storage and loopback HTTP. Readiness, queue installation and `alembic check` succeeded. The temporary stack was removed without changing development data. |
+
+Four synchronized dispatches competed for the same nearest rider across two orders. Each order received one offer on a different rider. Three orders racing for two slots produced two holds. Cancelling one immediately freed its slot. Direct database checks rejected a nonexistent slot, two holds for one order or slot and a second historical acceptance. A forced queue collision left ACCEPTED unchanged without a READY event. A separate failure after scheduling expiry rolled back both the reservation and the job.
+
+The P01 job-count assertion now counts its own queue because periodic reconciliation also enqueues work. P04 still rejects illegal jumps. The legal ACCEPTED → READY step is now tested with the dispatch queue installed.
+
+### Observed latency
+
+The worker test ran one active order at a time with two eligible riders and one CLI worker. READY took 44 ms with the worker stopped. After startup and a search without riders, a fresh ping produced a visible offer in 520 ms. With the worker warm and six duplicate dispatch jobs, the first offer appeared in 115 ms. A real 30-second wait produced the next rider's offer 275 ms after the database deadline.
+
+A separate Compose run used one paid order, two riders sending fresh locations, one worker with four concurrent job slots and an HTTP client polling roughly every 50 ms around the expected events. READY to first visible offer was 182 ms. The second rider saw the replacement 30.225 s after the first was observed. SQL measured 257.593 ms from deadline to replacement creation. Both deadlines were exactly 30 seconds from creation. The final states were EXPIRED and CANCELLED. Nine reconciliation jobs completed successfully. These are individual local smoke measurements.
+
+### Scope and next step
+
+The tests simulated a stalled job with a missing worker heartbeat and verified its recovery in PostgreSQL. Process termination mid-job and acceptance races remain P07 work. No public acceptance, pickup or delivery endpoint was added.
+
+**Next** — P07 covers offer acceptance, pickup, delivery and capacity release. It has not started.

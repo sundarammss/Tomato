@@ -8,6 +8,7 @@ from sqlalchemy.pool import NullPool
 from app.core.config import Settings
 from app.infrastructure.database import Base
 from app.modules.actors import models  # noqa: F401 - register application tables
+from app.modules.dispatch import models as dispatch_models  # noqa: F401
 from app.modules.orders import models as order_models  # noqa: F401
 from app.modules.payments import models as payment_models  # noqa: F401
 
