@@ -57,9 +57,9 @@ return live
 
 
 @asynccontextmanager
-async def redis_operation():
+async def redis_operation(timeout: float = 2):
     try:
-        async with asyncio.timeout(2):
+        async with asyncio.timeout(timeout):
             yield
     except (RedisError, TimeoutError) as exc:
         log.warning("rider_presence_unavailable", error_type=type(exc).__name__)
@@ -101,3 +101,20 @@ async def fresh_members(redis: Redis, scores: dict[UUID, int]) -> set[UUID]:
             _CHECK, 1 + len(keys), GEO_KEY, *keys, PRESENCE_SECONDS, *args
         )
     return {members[index - 1] for index in live}
+
+
+async def is_online(redis: Redis, rider_id: UUID) -> bool:
+    """Read one consistent presence snapshot, bounded while the slot is locked."""
+    key = location_key(rider_id)
+    async with redis_operation(timeout=0.25), redis.pipeline(transaction=True) as pipe:
+        pipe.hget(key, "received_us")
+        pipe.pttl(key)
+        pipe.zscore(GEO_KEY, str(rider_id))
+        pipe.time()
+        received, ttl, score, (seconds, micros) = await pipe.execute()
+    return (
+        received is not None
+        and ttl > 0
+        and score is not None
+        and seconds * 1_000_000 + micros - int(received) < PRESENCE_SECONDS * 1_000_000
+    )

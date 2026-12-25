@@ -77,6 +77,16 @@ class OrderEvent(Base):
     __table_args__ = (
         Index("ix_order_events_history", "order_id", "id"),
         Index(
+            "uq_order_assignment",
+            "order_id",
+            unique=True,
+            postgresql_where=text("assignment_offer_id IS NOT NULL"),
+        ),
+        CheckConstraint(
+            "assignment_offer_id IS NULL OR (old_status = 'READY' AND new_status = 'READY')",
+            name="assignment_keeps_ready",
+        ),
+        Index(
             "uq_order_placement",
             "order_id",
             unique=True,
@@ -105,6 +115,9 @@ class OrderEvent(Base):
             native_enum=False,
             create_constraint=True,
         )
+    )
+    assignment_offer_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("offers.id", name="assignment_offer")
     )
     occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 

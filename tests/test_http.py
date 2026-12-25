@@ -39,12 +39,26 @@ async def test_public_endpoints_without_dependencies():
             "/api/payments/webhook",
             "/api/riders/{id}/location",
             "/api/riders/{id}/offers",
+            "/api/riders/{id}/offers/{offerId}/accept",
         }
         create = paths["/api/orders"]["post"]
         read = paths["/api/orders/{id}"]["get"]
         assert create["security"] == read["security"] == [{"HTTPBearer": []}]
         assert paths["/api/orders/{id}/status"]["post"]["security"] == read["security"]
         assert paths["/api/riders/{id}/offers"]["get"]["security"] == read["security"]
+        accept = paths["/api/riders/{id}/offers/{offerId}/accept"]["post"]
+        assert accept["security"] == read["security"]
+        assert "requestBody" not in accept
+        assert {p["name"] for p in accept["parameters"]} == {"id", "offerId"}
+        assert set(accept["responses"]) == {
+            "200",
+            "401",
+            "403",
+            "404",
+            "409",
+            "422",
+            "503",
+        }
         ping = paths["/api/riders/{id}/location"]["post"]
         assert ping["security"] == read["security"]
         assert set(ping["responses"]) == {"200", "401", "403", "422", "503"}

@@ -69,3 +69,10 @@ async def api(running_api, orders_migrated):
         "total": 250.25,
     }
     return client, app.state.sessions, actors, payload
+
+
+@pytest_asyncio.fixture(scope="module", loop_scope="module")
+async def dispatch_schema(orders_migrated):
+    await run_cli(
+        "procrastinate", "--app=app.infrastructure.queue.app", "schema", "--apply"
+    )

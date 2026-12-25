@@ -82,7 +82,7 @@ async def change_status(
     payload: StatusChange,
     actor: Annotated[Actor, Depends(current_actor)],
 ) -> OrderResponse:
-    """Accept a paid order, mark it READY or cancel within the allowed window."""
+    """Apply a restaurant, assigned rider or cancellation transition."""
     async with request.app.state.sessions.begin() as session:
         order = await service.change_status(
             session, actor, id, payload.status, request.app.state.queue

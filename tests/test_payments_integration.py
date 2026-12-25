@@ -64,8 +64,9 @@ async def test_signed_payment_unlocks_acceptance(api):
     accepted = await status(client, order, restaurant, "ACCEPTED")
     assert accepted.status_code == 200
     assert accepted.json()["status"] == "ACCEPTED"
-    for target in ["PLACED", "PICKED_UP", "DELIVERED"]:
-        assert (await status(client, order, restaurant, target)).status_code == 409
+    assert (await status(client, order, restaurant, "PLACED")).status_code == 409
+    for target in ["PICKED_UP", "DELIVERED"]:
+        assert (await status(client, order, restaurant, target)).status_code == 403
     assert (await status(client, order, restaurant, "accepted")).status_code == 422
     assert (
         await status(client, order, actors["customers"][0], "CANCELLED")

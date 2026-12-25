@@ -13,7 +13,7 @@ from app.core.errors import DomainError
 from app.modules.actors.models import Actor, Restaurant
 from app.modules.dispatch.jobs import schedule_dispatch
 from app.modules.dispatch.models import OfferState
-from app.modules.dispatch.offers import lock_pending
+from app.modules.dispatch.offers import lock_reservation
 from app.modules.orders.domain import can_read, transition
 from app.modules.orders.models import (
     Order,
@@ -105,7 +105,7 @@ async def change_status(
     target: OrderStatus,
     queue: procrastinate.App,
 ) -> Order:
-    if target not in {OrderStatus.ACCEPTED, OrderStatus.READY, OrderStatus.CANCELLED}:
+    if target == OrderStatus.PLACED:
         raise DomainError(
             409, "INVALID_TRANSITION", "That status change is unavailable."
         )
@@ -115,7 +115,11 @@ async def change_status(
         # Only the actor who made this change can replay it without a new event.
         changed_by = await session.scalar(
             select(OrderEvent.actor_id)
-            .where(OrderEvent.order_id == order.id, OrderEvent.new_status == target)
+            .where(
+                OrderEvent.order_id == order.id,
+                OrderEvent.new_status == target,
+                OrderEvent.assignment_offer_id.is_(None),
+            )
             .order_by(OrderEvent.id.desc())
             .limit(1)
         )
@@ -131,7 +135,21 @@ async def change_status(
                 503, "DISPATCH_UNAVAILABLE", "Could not queue dispatch. Retry shortly."
             ) from None
     elif target == OrderStatus.CANCELLED:
-        offer = await lock_pending(session, order.id)
+        offer = await lock_reservation(session, order.id)
         if offer is not None:
             offer.state = OfferState.CANCELLED
+        # Keep the accepted offer and assignment event as history, revoke access.
+        order.rider_id = None
+    elif target in (OrderStatus.PICKED_UP, OrderStatus.DELIVERED):
+        offer = await lock_reservation(session, order.id)
+        if (
+            not offer
+            or offer.state != OfferState.ACCEPTED
+            or offer.rider_id != actor.id
+        ):
+            raise DomainError(
+                409, "ASSIGNMENT_REQUIRED", "A matching accepted offer is required."
+            )
+        if target == OrderStatus.DELIVERED:
+            offer.state = OfferState.COMPLETED
     return order

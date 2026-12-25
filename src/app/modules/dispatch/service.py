@@ -14,7 +14,7 @@ from app.modules.dispatch.jobs import (
     schedule_expiry,
 )
 from app.modules.dispatch.models import HELD, Offer, OfferState
-from app.modules.dispatch.offers import lock_pending
+from app.modules.dispatch.offers import lock_reservation
 from app.modules.orders.models import Order, OrderStatus, PaymentStatus
 from app.modules.orders.service import lock_order
 from app.modules.riders.presence import fresh_members
@@ -164,8 +164,12 @@ async def expire_offer(
     if order_id is None:
         return
     order = await lock_order(session, order_id)
-    offer = await lock_pending(session, order_id, offer_id)
-    if offer is None or offer.expires_at != deadline:
+    offer = await lock_reservation(session, order_id, offer_id)
+    if (
+        offer is None
+        or offer.state != OfferState.PENDING
+        or offer.expires_at != deadline
+    ):
         return
     now = await session.scalar(select(func.clock_timestamp()))
     if now < offer.expires_at:

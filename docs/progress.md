@@ -223,6 +223,40 @@ A separate Compose run used one paid order, two riders sending fresh locations, 
 
 ### Scope and next step
 
-The tests simulated a stalled job with a missing worker heartbeat and verified its recovery in PostgreSQL. Process termination mid-job and acceptance races remain P07 work. No public acceptance, pickup or delivery endpoint was added.
+P06 simulated a stalled job with a missing worker heartbeat and verified its recovery in PostgreSQL. P07 adds process termination and the rider delivery flow.
 
-**Next** — P07 covers offer acceptance, pickup, delivery and capacity release. It has not started.
+## P07 · Offer acceptance, pickup and delivery
+
+**PASS · 2026-12-25** — Delivery and dispatch races verified through HTTP and PostgreSQL.
+
+`POST /api/riders/{id}/offers/{offerId}/accept` takes no body. The rider must match the JWT, path and offer. A new acceptance requires fresh Redis presence and a valid reservation for an unassigned paid READY order. An offline rider can ping and retry before expiry. A Redis outage returns 503 without changing the reservation.
+
+Acceptance, timeout and cancellation lock the order, rider, numbered slot and offer in that order. PostgreSQL's `clock_timestamp()` is read after the locks and bounded presence check, so time spent waiting counts against the deadline. Equality is expired. The transaction changes PENDING to ACCEPTED on the existing slot, assigns the rider and writes a READY → READY history entry. Migration `0005_assignment_event` links this entry to the offer and limits each order to one assignment. Restaurant READY retries still find the original restaurant event.
+
+Only the assigned rider can use the existing status endpoint for PICKED_UP and then DELIVERED. Pickup retains the reservation. Delivery completes the offer and frees its slot. A winning rider can retry the same acceptance through delivery and receive the current order without new writes. A restaurant or admin can cancel through READY. Cancellation releases either kind of hold and clears the current rider to revoke access, preserving the original acceptance timestamp and assignment event.
+
+### Checks
+
+| Result | Check | Observed outcome |
+|---|---|---|
+| PASS | Before edits, `uv run pytest -q tests/test_dispatch.py tests/test_dispatch_integration.py --tb=short --show-capture=no` | All 19 P06 checks passed in 53.95 s, including duplicate dispatch, enqueue rollback, delayed worker startup, a new ping and real 30-second expiry with replacement. |
+| PASS | `uv run pytest -q tests/test_delivery_integration.py::TestDeliveryRaces --tb=short --show-capture=no -x` | 11 passed in 27.46 s with two CLI workers. |
+| FAIL → fixed | Initial full suite, reproduced with `uv run pytest -q tests/test_delivery_integration.py -k redis_outage --tb=short` | 211 passed and one failed. After the expected 503 the fixture deleted the Redis client before testing rollback. It now restores the original client in a finally block. |
+| PASS | `uv run pytest -q tests/test_delivery_integration.py -k "redis_outage or duplicate_accepts_and_delivery" --tb=short --show-capture=no` | Three passed in 20.18 s, 12 deselected. Forced rollback left the reservation pending and the next acceptance succeeded. |
+| PASS | Populated PostgreSQL 17 upgrade rehearsal | Ran `alembic upgrade 0004_offers`, seeded a paid READY order with three events and a pending offer, ran `alembic upgrade head` twice and `alembic check`. Existing data survived unchanged, no schema drift was detected and a duplicate assignment violated `uq_order_assignment`. |
+| PASS | `uv lock --check`, `uv run ruff check .`, `uv run ruff format --check .`, `git diff --check` | 96 packages resolved and 76 files formatted. No lint or whitespace findings. No dependency changes. |
+| PASS | `uv run pytest -q --tb=short --show-capture=no` | Final run passed all 212 tests in 232.69 s, including 152 unit and 60 integration cases across P01–P07. No skips. |
+
+### Race and recovery evidence
+
+Requests started together at a barrier using separate sessions. Fresh reads verified committed winners, events, reservation state and slot reuse. Ten duplicate accepts competed with a wrong rider and an early timeout. Repeated pickup and delivery each wrote one event. A stale acceptance lost to a replacement, and cancellation left no held slot regardless of which request won first. Two distinct worker IDs were observed dispatching while blocked on the same rider. Two orders competing for one slot and three competing for two slots each left exactly one waiting order. Delivery made the freed slot available to that order without a fresh ping.
+
+One acceptance waited behind a real rider lock across its deadline and returned 409 before the expiry job ran. The deadline races adjust only the relevant test rows. The P06 regression waits the actual 30 seconds. A separate test killed an isolated worker with SIGKILL while dispatch was blocked in PostgreSQL. No partial offer survived. A restarted worker retried the same job successfully and left one pending reservation.
+
+### HTTP walkthrough and scope
+
+An isolated Compose stack used PostgreSQL 17, Redis 7.4, a runtime-only API and two workers. Readiness and `alembic check` passed. With two online capacity-one riders, the first offer was visible 182 ms after READY. Twelve concurrent HTTP accepts returned the same assigned order with a single assignment in SQL. The wrong rider was denied. The winner picked up and delivered, and the customer read back DELIVERED. Without a new ping, the same rider received the next order on the same slot 144 ms after its READY. After cancellation of that second order, neither terminal order held a slot. These are single local observations. The temporary stack was removed and the shared development database was left unchanged.
+
+**Demo** — `uv run pytest -q tests/test_delivery_integration.py -k duplicate_accepts_and_delivery` runs the isolated two-worker delivery flow. See the [HTTP example](../README.md#accept-an-offer-and-deliver) for a manual walkthrough.
+
+**Next** — P08 covers customer SSE tracking and ETA. It has not started.

@@ -3,10 +3,13 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Request
 
+from app.core.errors import DomainError
 from app.core.http import ErrorResponse
 from app.modules.actors.auth import require_roles, require_self
 from app.modules.actors.models import Actor, Role
+from app.modules.dispatch.acceptance import accept_offer
 from app.modules.dispatch.offers import pending_offers
+from app.modules.orders.schemas import OrderResponse
 from app.modules.riders.presence import update_location
 from app.modules.riders.schemas import (
     LocationResult,
@@ -52,3 +55,22 @@ async def offers(
                 OfferSummary(offer_id=row.id, order_id=row.order_id) for row in rows
             ]
         )
+
+
+@router.post(
+    "/{id}/offers/{offerId}/accept",
+    responses={code: {"model": ErrorResponse} for code in (404, 409)},
+)
+async def accept(
+    request: Request,
+    id: UUID,
+    offerId: UUID,
+    actor: Annotated[Actor, Depends(require_roles(Role.RIDER))],
+) -> OrderResponse:
+    """Accept the signed-in rider's specific offer. Send no request body."""
+    require_self(actor, id)
+    if await request.body():
+        raise DomainError(422, "INVALID_REQUEST", "Offer acceptance takes no body.")
+    async with request.app.state.sessions.begin() as session:
+        order = await accept_offer(session, request.app.state.redis, actor.id, offerId)
+        return OrderResponse.from_order(order)
