@@ -17,6 +17,7 @@ from app.modules.riders.schemas import (
     OfferSummary,
     RiderLocation,
 )
+from app.modules.tracking.notifications import notify_order
 
 router = APIRouter(
     prefix="/api/riders",
@@ -72,5 +73,9 @@ async def accept(
     if await request.body():
         raise DomainError(422, "INVALID_REQUEST", "Offer acceptance takes no body.")
     async with request.app.state.sessions.begin() as session:
-        order = await accept_offer(session, request.app.state.redis, actor.id, offerId)
-        return OrderResponse.from_order(order)
+        order, changed = await accept_offer(
+            session, request.app.state.redis, actor.id, offerId
+        )
+    if changed:
+        await notify_order(request.app.state.redis, order.id)
+    return OrderResponse.from_order(order)

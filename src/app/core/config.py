@@ -43,6 +43,8 @@ class Settings(BaseSettings):
 
 
 class APISettings(Settings):
+    eta_speed_kmh: float = Field(default=25, ge=1, le=200, allow_inf_nan=False)
+    eta_road_factor: float = Field(default=1.3, ge=1, le=10, allow_inf_nan=False)
     jwt_secret: SecretStr
     payment_webhook_secret: SecretStr | None = None
     payment_webhook_tolerance_seconds: int = Field(default=300, ge=0)

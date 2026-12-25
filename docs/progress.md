@@ -259,4 +259,36 @@ An isolated Compose stack used PostgreSQL 17, Redis 7.4, a runtime-only API and 
 
 **Demo** — `uv run pytest -q tests/test_delivery_integration.py -k duplicate_accepts_and_delivery` runs the isolated two-worker delivery flow. See the [HTTP example](../README.md#accept-an-offer-and-deliver) for a manual walkthrough.
 
-**Next** — P08 covers customer SSE tracking and ETA. It has not started.
+## P08 · Live SSE tracking and ETA
+
+**PASS · 2026-12-25** — Owner-only live tracking and ETA verified across API processes and through Compose.
+
+### Behavior and decisions
+
+- `GET /api/orders/{id}/track` checks the customer JWT and ownership before opening the stream. Other roles receive 403 and unrelated customers receive 404. The first event is always the current snapshot. Each subsequent status, assignment or location event includes the full state and approximate ETA. Delivery and cancellation hide location, send the final state and close. A terminal reconnect receives one snapshot.
+- Status and assignment handlers publish a Redis signal only after PostgreSQL commits a real change. A retry does not publish again. The existing atomic location script signals only the updated rider's channel after accepting a newer ping. Messages contain no coordinates. Pending offers create no rider subscription. No new tables or dependencies were needed.
+- Each stream waits for the order subscription acknowledgement before reading current state. Once assigned, it also subscribes to that rider before reading the location. A short PostgreSQL session verifies the owner and current assignment after the Redis read. This prevents a racing cancellation from leaking the next location. A shared event flag coalesces bursts while FastAPI bounds the outgoing buffers. Disconnects close both subscriptions. A five-second idle refresh detects missed notifications and stale presence. A lost connection can recover by opening a fresh stream.
+- The ETA formula uses Haversine distance via the restaurant before pickup and directly to the destination afterwards. Defaults are 25 km/h and a 1.3 road factor, configurable in `.env`. The estimate excludes traffic, stops and preparation. Unknown or cancelled ETAs are null, delivery is zero. The [README walkthrough](../README.md#track-an-order-live) covers event fields, freshness, error codes, heartbeats, headers and reconnects.
+
+### Verification
+
+| Result | Check | Observed outcome |
+|---|---|---|
+| PASS | Before edits, `uv run pytest -q tests/test_acceptance.py tests/test_delivery_integration.py --tb=short --show-capture=no` | 27 passed in 50.20 s. P07 delivery, capacity reuse, concurrent acceptance, timeout and cancellation races, and worker restart passed. |
+| PASS | `uv run pytest -q -s tests/test_tracking_integration.py -k live_delivery --tb=short` | A real HTTPX-SSE client connected to a separate Uvicorn process. A CLI worker dispatched the order. The three READY estimates were 646, 729 and 833 seconds, then 417 at pickup and zero at delivery. |
+| PASS | `uv run pytest -q tests/test_tracking.py tests/test_tracking_integration.py --tb=short --show-capture=no` | All 23 P08 tests passed in 48.41 s. Includes 15 unit and eight integration cases with real PostgreSQL 17 and Redis 7.4. |
+| PASS | `uv lock --check`, `uv run ruff check .`, `uv run ruff format --check .`, `git diff --check` | 96 packages resolved, 83 files formatted and no lint or whitespace findings. Local documentation links and Bash examples passed static checks. |
+| PASS | `uv run pytest -q --tb=short --show-capture=no` | 235 passed in 281.04 s with no skips. All 167 unit and 68 integration tests passed across P01–P08, including the real 30-second offer expiry, 60-second presence expiry and worker recovery checks. |
+| PASS | Isolated Compose first run, `alembic check` and README curl walkthrough | Runtime-only API and worker started with temporary database and Redis storage on an isolated project. Readiness passed after startup retries. No outstanding migration operations. The project was removed without touching development data. |
+
+### Evidence and limits
+
+A second database session observed the committed state at publish time. Failed transitions and idempotent replays produced no extra publications. A deliberately dropped cancellation signal still led to a terminal event on refresh. Expiring only the test rider's Redis key produced null location and ETA until a fresh ping. A ten-ping burst returned the latest point with no checked-out session between reads. A controlled cancellation between the location read and database check suppressed that point.
+
+Two concurrent customers tracked separate orders sharing a capacity-two rider. Only assigned orders received movement. Cancelling one stopped that subscription while the other continued. Redis subscriber counts returned to zero on disconnect and completion. Other checks covered authorization, the 15-second idle comment, early Redis failure, anti-buffering headers and reconnection after missed movement.
+
+The Compose run used the README commands on a dynamic loopback port. `curl -N` saw ACCEPTED, READY, assignment, two movements five seconds apart, pickup and delivery. ETA went from 263 to 255 to 243 seconds, remained 243 at the restaurant and reached zero at delivery. The stream closed on its own.
+
+This is a current-state stream. Rapid updates can coalesce and reconnects do not replay history. Each client uses one order subscription and at most one rider subscription. Production proxy behavior and high-load capacity remain unverified.
+
+**Next** — P09 covers grounded support and operational delay reasons. It has not started.

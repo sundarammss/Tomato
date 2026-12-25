@@ -47,7 +47,8 @@ def assign(order: Order, offer: Offer, rider_id: UUID, now: datetime) -> None:
 
 async def accept_offer(
     session: AsyncSession, redis: Redis, rider_id: UUID, offer_id: UUID
-) -> Order:
+) -> tuple[Order, bool]:
+    """Return the order and whether this request changed it."""
     # Resolve ownership without locking an offer ahead of its order.
     order_id = await session.scalar(
         select(Offer.order_id).where(Offer.id == offer_id, Offer.rider_id == rider_id)
@@ -65,7 +66,7 @@ async def accept_offer(
             )
         )
         if winner is not None:
-            return order
+            return order, False
 
     offer = await lock_reservation(session, order_id, offer_id)
     if not offer or offer.state != OfferState.PENDING:
@@ -80,4 +81,4 @@ async def accept_offer(
     # after all locks and the Redis read, when the decision is made.
     now = await session.scalar(select(func.clock_timestamp()))
     assign(order, offer, rider_id, now)
-    return order
+    return order, True

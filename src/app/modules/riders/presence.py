@@ -33,6 +33,8 @@ if expires <= now_ms then return 0 end
 redis.call('GEOADD', KEYS[1], ARGV[2], ARGV[3], ARGV[1])
 redis.call('HSET', KEYS[2], 'lng', ARGV[2], 'lat', ARGV[3], 'received_us', ARGV[4])
 redis.call('PEXPIREAT', KEYS[2], expires)
+-- Publish only a wake-up on this rider's channel. Never broadcast coordinates.
+redis.call('PUBLISH', KEYS[2], 'changed')
 return 1
 """
 
@@ -103,18 +105,25 @@ async def fresh_members(redis: Redis, scores: dict[UUID, int]) -> set[UUID]:
     return {members[index - 1] for index in live}
 
 
-async def is_online(redis: Redis, rider_id: UUID) -> bool:
-    """Read one consistent presence snapshot, bounded while the slot is locked."""
+async def current_location(redis: Redis, rider_id: UUID) -> RiderLocation | None:
+    """Read coordinates, server time and presence in one Redis transaction."""
     key = location_key(rider_id)
     async with redis_operation(timeout=0.25), redis.pipeline(transaction=True) as pipe:
-        pipe.hget(key, "received_us")
+        pipe.hmget(key, "received_us", "lat", "lng")
         pipe.pttl(key)
         pipe.zscore(GEO_KEY, str(rider_id))
         pipe.time()
-        received, ttl, score, (seconds, micros) = await pipe.execute()
-    return (
-        received is not None
-        and ttl > 0
-        and score is not None
-        and seconds * 1_000_000 + micros - int(received) < PRESENCE_SECONDS * 1_000_000
-    )
+        (received, lat, lng), ttl, score, (seconds, micros) = await pipe.execute()
+    if None in (received, lat, lng, score) or ttl <= 0:
+        return None
+    try:
+        if seconds * 1_000_000 + micros - int(received) >= PRESENCE_SECONDS * 1_000_000:
+            return None
+        return RiderLocation(lat=float(lat), lng=float(lng))
+    except (ValueError, OverflowError):
+        log.warning("invalid_rider_presence")
+        return None
+
+
+async def is_online(redis: Redis, rider_id: UUID) -> bool:
+    return await current_location(redis, rider_id) is not None

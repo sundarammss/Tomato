@@ -11,6 +11,7 @@ from app.modules.actors.auth import current_actor, require_roles
 from app.modules.actors.models import Actor, Role
 from app.modules.orders import service
 from app.modules.orders.schemas import OrderCreate, OrderResponse, StatusChange
+from app.modules.tracking.notifications import notify_order
 
 
 class OrderRoute(APIRoute):
@@ -84,7 +85,9 @@ async def change_status(
 ) -> OrderResponse:
     """Apply a restaurant, assigned rider or cancellation transition."""
     async with request.app.state.sessions.begin() as session:
-        order = await service.change_status(
+        order, changed = await service.change_status(
             session, actor, id, payload.status, request.app.state.queue
         )
-        return OrderResponse.from_order(order)
+    if changed:
+        await notify_order(request.app.state.redis, order.id)
+    return OrderResponse.from_order(order)

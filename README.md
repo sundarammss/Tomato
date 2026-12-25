@@ -1,6 +1,6 @@
 # Tomato
 
-Tomato is a real-time food delivery backend. FastAPI and a separate Procrastinate worker share PostgreSQL 17 and Redis 7.4. Customers can create orders, retry safely and read their orders. Signed payments unlock restaurant acceptance. Authorized actors can cancel within their allowed window. When restaurants mark orders READY, a worker offers them to nearby available riders. Riders can accept their own offers, pick up orders and complete deliveries. The optional evaluation endpoint provisions test actors. See [phase evidence](docs/progress.md).
+Tomato is a real-time food delivery backend. FastAPI and a separate Procrastinate worker share PostgreSQL 17 and Redis 7.4. Customers can create orders, retry safely and read their orders. Signed payments unlock restaurant acceptance. Authorized actors can cancel within their allowed window. When restaurants mark orders READY, a worker offers them to nearby available riders. Riders can accept their own offers, pick up orders and complete deliveries. Customers can stream live order status, rider movement and approximate ETA. The optional evaluation endpoint provisions test actors. See [phase evidence](docs/progress.md).
 
 ## First run
 
@@ -283,7 +283,11 @@ with httpx.Client(base_url="http://127.0.0.1:8000") as client:
     assigned = client.post(accept, headers=auth).raise_for_status().json()
     assert assigned["status"] == "READY" and assigned["rider_id"] == rider["id"]
     assert client.post(accept, headers=auth).raise_for_status().json() == assigned
+    for lat in (13.0833, 13.0827):
+        time.sleep(5)
+        client.post(base + "/location", headers=auth, json={"lat": lat, "lng": 80.2707}).raise_for_status()
     for target in ("PICKED_UP", "DELIVERED"):
+        time.sleep(1)
         result = client.post(status, headers=auth, json={"status": target}).raise_for_status()
         print(result.json()["status"])
 PYTHON
@@ -301,6 +305,40 @@ Only the winning rider can replay the exact acceptance for the current order, in
 Invalid credentials return 401. A disallowed role or a different rider in the path returns 403. Missing offers and offers belonging to a different rider return 404. Invalid UUIDs or a nonempty acceptance body return 422. Expired, superseded, cancelled or otherwise unavailable offers return 409. A rider with expired presence receives 409 `RIDER_OFFLINE` and can ping and retry while the offer remains valid. Redis failure returns 503 and leaves the reservation unchanged.
 
 The server checks [PostgreSQL's actual clock](https://www.postgresql.org/docs/17/functions-datetime.html#FUNCTIONS-DATETIME-CURRENT) after taking the locks. An acceptance that waited past its deadline fails even when the expiry worker has not run.
+
+## Track an order live
+
+Only the owning customer can open `GET /api/orders/{id}/track`. With a running P07 stack, recreate the API to pick up the new code and optional settings. There is no schema change.
+
+```bash
+docker compose --profile app up -d --force-recreate --no-deps api
+```
+
+For a live demo, complete [Pay and accept an order](#pay-and-accept-an-order) with a fresh order. Start this stream in the same shell **before** running [Accept an offer and deliver](#accept-an-offer-and-deliver). The private header file keeps the bearer token out of the curl command line.
+
+```bash
+order_id=$(uv run python -c 'import json,sys; print(json.load(sys.stdin)["id"])' < "$credentials/actors.json.order")
+uv run python -c 'import json,sys; print("Authorization: Bearer " + json.load(sys.stdin)["customers"][0]["token"])' \
+  < "$credentials/actors.json" > "$credentials/customer.header"
+curl -N -fsS -H @"$credentials/customer.header" -H 'Accept: text/event-stream' \
+  "http://127.0.0.1:8000/api/orders/$order_id/track" &
+tracker=$!
+```
+
+Wait for `event: snapshot`, run the delivery example, then use `wait "$tracker"`. Run the stream command again after delivery to receive the final snapshot and exit. For a standalone test with HTTPX-SSE, Uvicorn and a worker, use `uv run pytest -q -s tests/test_tracking_integration.py -k live_delivery`.
+
+Each SSE event contains the complete current view. The event name is `snapshot` on connection, `status` on a stage change, `assignment` when a rider accepts or `location` on movement or expiry. ETA updates travel with the event that caused them. For example, an unassigned order looks like this.
+
+```text
+event: status
+data: {"order_id":"<order UUID>","status":"READY","rider_id":null,"location":null,"eta_seconds":null,"observed_at":"2026-12-25T12:00:00Z","freshness":"unavailable"}
+```
+
+- `observed_at` is the UTC snapshot time. A `fresh` rider location contains numeric `lat` and `lng`. An assigned rider with missing or expired presence is `stale`. Unassigned and terminal orders have `unavailable` location. Both cases hide coordinates. A pending offer reveals no rider.
+- Approximate travel time is the Haversine distance in km multiplied by `ETA_ROAD_FACTOR` (default 1.3, range 1–10), divided by `ETA_SPEED_KMH` (default 25, range 1–200) and rounded up to whole seconds after conversion. Before pickup the route goes via the restaurant. After pickup it goes directly to the destination. The estimate excludes preparation, stops and traffic. Unknown and cancelled ETAs are null. Delivery returns zero.
+- Redis Pub/Sub carries change signals. The server refreshes from PostgreSQL and Redis on notification and every five idle seconds to catch expiry or missed updates. Rapid pings can coalesce. Reconnect for current state. There is no historical replay. DELIVERED and CANCELLED send a final state and close the connection.
+- [FastAPI SSE](https://fastapi.tiangolo.com/tutorial/server-sent-events/) sends idle comment heartbeats about every 15 seconds and sets `Cache-Control: no-cache` and `X-Accel-Buffering: no`. Keep buffering disabled on any intermediary.
+- Standard JSON errors apply before streaming. Invalid credentials return 401, other roles 403, an unrelated or missing order 404 and an invalid UUID 422. A failed Redis subscription returns 503. If tracking fails midstream, reconnect to recover.
 
 ## Verify the services
 

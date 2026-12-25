@@ -36,6 +36,7 @@ async def test_public_endpoints_without_dependencies():
             "/api/orders",
             "/api/orders/{id}",
             "/api/orders/{id}/status",
+            "/api/orders/{id}/track",
             "/api/payments/webhook",
             "/api/riders/{id}/location",
             "/api/riders/{id}/offers",
@@ -43,6 +44,10 @@ async def test_public_endpoints_without_dependencies():
         }
         create = paths["/api/orders"]["post"]
         read = paths["/api/orders/{id}"]["get"]
+        track = paths["/api/orders/{id}/track"]["get"]
+        assert track["security"] == read["security"]
+        assert set(track["responses"]["200"]["content"]) == {"text/event-stream"}
+        assert set(track["responses"]) == {"200", "401", "403", "404", "422", "503"}
         assert create["security"] == read["security"] == [{"HTTPBearer": []}]
         assert paths["/api/orders/{id}/status"]["post"]["security"] == read["security"]
         assert paths["/api/riders/{id}/offers"]["get"]["security"] == read["security"]

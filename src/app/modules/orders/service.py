@@ -104,7 +104,8 @@ async def change_status(
     order_id: UUID,
     target: OrderStatus,
     queue: procrastinate.App,
-) -> Order:
+) -> tuple[Order, bool]:
+    """Return the order and whether this request changed it."""
     if target == OrderStatus.PLACED:
         raise DomainError(
             409, "INVALID_TRANSITION", "That status change is unavailable."
@@ -124,7 +125,7 @@ async def change_status(
             .limit(1)
         )
         if changed_by == actor.id:
-            return order
+            return order, False
     transition(order, actor, target)
     if target == OrderStatus.READY:
         try:
@@ -152,4 +153,4 @@ async def change_status(
             )
         if target == OrderStatus.DELIVERED:
             offer.state = OfferState.COMPLETED
-    return order
+    return order, True
