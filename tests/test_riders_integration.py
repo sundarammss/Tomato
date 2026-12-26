@@ -98,14 +98,23 @@ async def test_location_renewal_expiry_and_return(running_api):
     await ping(client, first, 11)
     await ping(client, second, 11.01)
     assert 58000 < await redis.pttl(key) <= 60000
+    received_ms = int(await redis.hget(key, "received_us")) // 1000
+    assert await redis.pexpiretime(key) == received_ms + 60000
     await asyncio.sleep(5)
     await ping(client, second, 11.02)
     renewed = location_key(UUID(second["id"]))
     assert await redis.pttl(renewed) - await redis.pttl(key) > 4500
-    await asyncio.sleep((await redis.pttl(key) - 1200) / 1000)
-    assert ids(await search(app, actors)) == [first["id"], second["id"]]
-    assert 0 < await redis.pttl(key) <= 1200
-    await asyncio.sleep(await redis.pttl(key) / 1000 + 0.1)
+    # Follow the Redis clock instead of relying on a single long host sleep.
+    # Verify that the lookup itself finishes inside the final 1.2 seconds.
+    async with asyncio.timeout(65):
+        while (remaining := await redis.pttl(key)) > 1200:
+            await asyncio.sleep(min(1, (remaining - 1100) / 1000))
+        assert 0 < remaining <= 1200
+        before_expiry = ids(await search(app, actors))
+        assert 0 < await redis.pttl(key) <= remaining
+        assert before_expiry == [first["id"], second["id"]]
+        while await redis.exists(key):
+            await asyncio.sleep(0.05)
     assert not await redis.exists(key)
     assert await redis.zscore(GEO_KEY, first["id"]) is not None
     assert ids(await search(app, actors)) == [second["id"]]

@@ -13,6 +13,8 @@ from app.modules.actors import routes as actors
 from app.modules.orders import routes as orders
 from app.modules.payments import routes as payments
 from app.modules.riders import routes as riders
+from app.modules.support import routes as support
+from app.modules.support.provider import provider_client
 from app.modules.tracking import routes as tracking
 from app.workers import create_queue
 
@@ -32,6 +34,9 @@ async def lifespan(app: FastAPI):
         app.state.queue = await stack.enter_async_context(
             create_queue(settings).open_async()
         )
+        app.state.support_client = provider_client(settings)
+        if app.state.support_client is not None:
+            stack.push_async_callback(app.state.support_client.close)
         log.info("api_started")
         yield
     log.info("api_stopped")
@@ -46,6 +51,7 @@ def create_app(settings: APISettings) -> FastAPI:
     app.include_router(payments.router)
     app.include_router(riders.router)
     app.include_router(tracking.router)
+    app.include_router(support.router)
     if settings.enable_eval_routes:
         app.include_router(actors.router)
     return app

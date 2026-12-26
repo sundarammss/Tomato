@@ -291,4 +291,39 @@ The Compose run used the README commands on a dynamic loopback port. `curl -N` s
 
 This is a current-state stream. Rapid updates can coalesce and reconnects do not replay history. Each client uses one order subscription and at most one rider subscription. Production proxy behavior and high-load capacity remain unverified.
 
-**Next** — P09 covers grounded support and operational delay reasons. It has not started.
+## P09 · Grounded support and operational delay reasons
+
+**PASS · 2026-12-26** — P09 implementation and local acceptance checks passed. The external OpenRouter check remains unrun.
+
+### Behavior and decisions
+
+- `POST /api/support/ask` takes a customer JWT, order UUID and question. The API checks ownership before any provider call, releases the session and reauthorizes when it reads the facts. While a provider response was paused in a test, the pool had zero checked-out connections. A simultaneous cancellation succeeded and the answer reflected CANCELLED.
+- A lifespan-managed asynchronous OpenAI client asks an OpenRouter-compatible model to select read-only functions. The model receives only recognized English support words. It cannot supply an order ID, actor, query or mutation. The server checks the entire tool list and its empty arguments before execution. The provider gets one request, a five-second default timeout and no retries. The server limits distinct function requests to three by default.
+- `order_snapshot`, `tracking_eta` and `delay_evidence` share a read-only PostgreSQL repeatable-read snapshot. Tracking reuses P08 presence and ETA. Dispatch eligibility reuses the P05 search with Redis cleanup disabled. Evidence uses existing history, latest offer, assignment, pickup and database time. No schema, queue, package or lockfile change was required.
+- The server renders the answer and factual fields from tool outputs. It ignores model prose. Mode and selected tools appear in logs and responses. Missing credentials, invalid tool selections and provider failures run the same tools using deterministic selection. An unavailable Redis service gives unknown freshness and ETA for an assigned rider. Expired presence instead provides evidence of an offline rider.
+- `GET /api/admin/orders/{id}/delay` returns the current reason and supporting evidence, including time thresholds. This route requires an admin JWT and never invokes a provider. See [support setup and precedence](../README.md#ask-about-an-order) for the operational defaults and public contract.
+
+### Verification
+
+| Result | Check | Observed outcome |
+|---|---|---|
+| PASS | Before edits, `uv run pytest -q tests/test_tracking.py tests/test_tracking_integration.py --tb=short --show-capture=no` | 23 passed in 51.93 s. P08 authorization, assignment, two movements and ETA changes, pickup, delivery, stale data, reconnects and disconnect cleanup passed. |
+| PASS | `uv run pytest -q tests/test_support.py tests/test_support_integration.py --tb=short --show-capture=no` | 41 passed in 23.33 s. Includes 36 unit and five integration tests with PostgreSQL 17, Redis 7.4, the real SDK and a local HTTP test server. |
+| PASS | `.venv/bin/pytest -q -m 'not integration' --tb=short` | 203 passed in 0.76 s, 73 integration tests deselected. |
+| PASS | `uv run pytest -q tests/test_support_integration.py -k sdk_tracking_and_delay --tb=short --show-capture=no` | Standalone walkthrough passed in 13.20 s with four tests deselected. |
+| FAIL | Initial `uv run pytest -q --tb=short --show-capture=no` | 275 passed and one failed in 299.25 s. The P05 pre-expiry search found only the renewed rider. The original test failed before recording the remaining TTL, so the exact timing of that search is unknown. |
+| PASS | `uv run pytest -q tests/test_riders_integration.py -k location_renewal_expiry_and_return --tb=short --show-capture=no` | One passed in 72.55 s, nine deselected. The test now checks the exact 60-second deadline, follows Redis time instead of relying on one long sleep and checks the TTL before and after the search in the last 1.2 seconds. The production window is unchanged. |
+| PASS | Final `uv run pytest -q --tb=short --show-capture=no --junitxml=/tmp/tomato-p09-final-1798280957.xml` | After an interrupted rerun, a fresh run passed all 276 tests in 304.54 s. The saved report confirms 203 unit and 73 integration cases across P01–P09, including the corrected presence test, with zero failures, errors or skips. |
+| PASS | `uv lock --check`, `uv run ruff check .`, `uv run ruff format --check .`, `git diff --check` | 96 packages resolved, 93 Python files formatted, no lint or whitespace findings. |
+| PASS | Isolated Compose first run, `alembic check`, README support commands and `uv run python scripts/check_support_provider.py "$credentials/actors.json"` with temporary loopback ports | The runtime-only API and worker started. No migration drift. An ACCEPTED order showed ON_TIME after seven seconds against 1200. Both fallback answers matched the current order. The script exited nonzero on fallback and passed when a second API process used a controlled loopback provider. Temporary services and storage were removed. |
+| UNRUN | External OpenRouter model | No `OPENROUTER_API_KEY` was present. Use the [provider check](../README.md#check-the-support-provider) with an authorized key and synthetic order. The local provider tests verify the SDK path and response handling only. |
+
+### Failure and concurrency checks
+
+Unrelated customers received 404 and forbidden roles received 403 before provider access. Unsupported functions, malformed inputs, cross-order arguments, repeated or excessive calls, a provider 503 and timeout all failed safely. Prompt injection could not cancel or read another order. Fabricated delivery, traffic and ETA claims did not appear in answers. Tests confirmed that customer questions returned the expected tools and current facts for fresh movement, stale presence and delivery.
+
+An overdue preparation, empty live search, expired response window, overdue pickup, overdue delivery and stale rider each returned the corresponding reason. Tests adjusted timestamps only in isolated fixtures. A live replacement supersedes an older timeout. Availability checks preserved stale GEO entries. No offer was issued or expired by a support read.
+
+**Demo** — `uv run pytest -q tests/test_support_integration.py -k sdk_tracking_and_delay` follows an order through assignment, movement, pickup, loss of rider presence and delivery using the local provider fixture.
+
+**Next** — P10 covers black-box acceptance and the simulator. It has not started.

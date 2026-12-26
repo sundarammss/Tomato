@@ -340,6 +340,66 @@ data: {"order_id":"<order UUID>","status":"READY","rider_id":null,"location":nul
 - [FastAPI SSE](https://fastapi.tiangolo.com/tutorial/server-sent-events/) sends idle comment heartbeats about every 15 seconds and sets `Cache-Control: no-cache` and `X-Accel-Buffering: no`. Keep buffering disabled on any intermediary.
 - Standard JSON errors apply before streaming. Invalid credentials return 401, other roles 403, an unrelated or missing order 404 and an invalid UUID 422. A failed Redis subscription returns 503. If tracking fails midstream, reconnect to recover.
 
+## Ask about an order
+
+For a running P08 stack, recreate the API with `docker compose --profile app up -d --force-recreate --no-deps api`. There is no new migration. Missing provider credentials enable local answers. Use the same private directory and order from [Pay and accept an order](#pay-and-accept-an-order). This example also creates an admin in your local test database.
+
+```bash
+uv run python -m app.modules.actors.cli create-admin > "$credentials/admin.json"
+uv run python - "$credentials" <<'PYTHON'
+import json, sys
+from pathlib import Path
+import httpx
+
+folder = Path(sys.argv[1])
+owner = json.loads((folder / "actors.json").read_text())["customers"][0]
+order_id = json.loads((folder / "actors.json.order").read_text())["id"]
+admin = json.loads((folder / "admin.json").read_text())
+def auth(actor):
+    return {"Authorization": "Bearer " + actor["token"]}
+
+with httpx.Client(base_url="http://127.0.0.1:8000", timeout=65) as client:
+    for question in ("Where is my order?", "Why is it late?"):
+        body = {"order_id": order_id, "question": question}
+        result = client.post("/api/support/ask", json=body, headers=auth(owner)).raise_for_status().json()
+        print(result["mode"], result["tools"], result["answer"])
+    report = client.get(f"/api/admin/orders/{order_id}/delay", headers=auth(admin)).raise_for_status().json()
+    print(report["reason_code"], report["evidence"])
+PYTHON
+```
+
+- `POST /api/support/ask` accepts only an order UUID and a trimmed question of 1–500 characters. Only the owning customer can ask. The response includes `answer`, `mode`, `tools`, `order_id`, `status`, `payment_status`, `rider_id`, `observed_at`, `eta_seconds`, `freshness` and `reason_code`. Unrequested or unavailable fields can be null. A delay assessment with insufficient evidence returns `UNKNOWN`. ETA follows [live tracking](#track-an-order-live).
+- `GET /api/admin/orders/{id}/delay` is admin-only. It returns tracking facts, a reason code and evidence with stage and assignment times, elapsed seconds, the threshold, latest offer attempt, state, deadline and any availability check. It never calls the model.
+- Both return 200 on success, 401 for invalid credentials, 403 for other roles, 404 for a missing or concealed order and 422 for invalid input. Valid local fallback answers also return 200.
+
+### How delay reasons work
+
+The first applicable rule wins. Thresholds are positive seconds and include equality. These defaults are operational estimates, independent of the 30-second offer window and 60-second rider presence window.
+
+| Current evidence | Reason |
+|---|---|
+| PLACED, terminal order or missing timing evidence | `UNKNOWN` |
+| ACCEPTED for at least `PREPARATION_DELAY_SECONDS` (1200) | `RESTAURANT_PREPARATION_DELAY` |
+| Unassigned READY with an expired latest offer, even before worker cleanup | `RIDER_OFFER_TIMEOUT`. A fresh pending replacement has its own response window. |
+| READY without any offers for at least `DISPATCH_DELAY_SECONDS` (60) | `NO_AVAILABLE_RIDERS` only after an empty live eligibility check. Available riders or unavailable evidence leave the cause `UNKNOWN`. |
+| Assigned READY or PICKED_UP with stale presence | `RIDER_OFFLINE`. Redis failure gives `UNKNOWN`. |
+| Fresh rider waiting at least `PICKUP_DELAY_SECONDS` (600) since assignment or `DELIVERY_DELAY_SECONDS` (1800) since pickup | `PICKUP_DELAY` or `DELIVERY_DELAY`, respectively |
+| Normal preparation, dispatch, offer response or travel within its window | `ON_TIME` |
+
+### Check the support provider
+
+Run `uv run pytest -q tests/test_support.py tests/test_support_integration.py` for the offline checks. These use the OpenAI SDK against a local test server and real isolated data services.
+
+For a real check, configure `OPENROUTER_API_KEY` privately in the API's ignored `.env` and use an authorized [tool-calling model](https://openrouter.ai/docs/guides/features/tool-calling). The defaults are `OPENROUTER_BASE_URL=https://openrouter.ai/api/v1`, `OPENROUTER_MODEL=openai/gpt-4o-mini`, `SUPPORT_TIMEOUT_SECONDS=5` and `SUPPORT_MAX_TOOL_CALLS=3` (1–3). A live check can incur provider charges. Use a stable synthetic order and unexpired owner credentials.
+
+```bash
+docker compose --profile app up -d --force-recreate --no-deps api
+curl --retry 30 --retry-all-errors --retry-delay 2 -fsS http://127.0.0.1:8000/ready
+uv run python scripts/check_support_provider.py "$credentials/actors.json"
+```
+
+The script requires `mode=model` and checks each answer's tools and current order state. The API sends only recognized English support words for tool selection. The server supplies the actor and order to read-only tools. A single provider request can select `order_snapshot`, `tracking_eta` or `delay_evidence` with empty arguments. The server writes the factual answer locally. Timeouts, unsupported calls, missing credentials or insufficient tool selection use the same local tools with `mode=fallback`. The API logs the mode and selected tools without recording the question.
+
 ## Verify the services
 
 - `GET /health` returns 200 when the API can respond.

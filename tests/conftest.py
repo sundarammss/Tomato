@@ -30,6 +30,7 @@ def isolated_services():
         )
         monkeypatch.setenv("JWT_SECRET", secrets.token_hex(32))
         monkeypatch.setenv("ENABLE_EVAL_ROUTES", "false")
+        monkeypatch.setenv("OPENROUTER_API_KEY", "")
         monkeypatch.setenv("PAYMENT_WEBHOOK_SECRET", secrets.token_hex(32))
         monkeypatch.setenv("PAYMENT_WEBHOOK_TOLERANCE_SECONDS", "300")
         yield

@@ -70,6 +70,7 @@ async def find_candidates(
     radius_km: float = DEFAULT_RADIUS_KM,
     limit: int = 10,
     exclude: Collection[UUID] = (),
+    prune: bool = True,
 ) -> list[Candidate]:
     """Find nearby riders with free capacity. This read never reserves a slot."""
     if not isfinite(radius_km) or radius_km <= 0 or limit < 1:
@@ -111,7 +112,7 @@ async def find_candidates(
             if not scores:
                 continue
             available = await available_riders(session, scores.keys())
-            fresh = await fresh_members(redis, scores)
+            fresh = await fresh_members(redis, scores, prune=prune)
             candidates.extend(
                 Candidate(rider_id, distances[rider_id], scores[rider_id])
                 for rider_id in available & fresh

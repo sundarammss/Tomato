@@ -38,12 +38,20 @@ async def test_public_endpoints_without_dependencies():
             "/api/orders/{id}/status",
             "/api/orders/{id}/track",
             "/api/payments/webhook",
+            "/api/support/ask",
+            "/api/admin/orders/{id}/delay",
             "/api/riders/{id}/location",
             "/api/riders/{id}/offers",
             "/api/riders/{id}/offers/{offerId}/accept",
         }
         create = paths["/api/orders"]["post"]
         read = paths["/api/orders/{id}"]["get"]
+        for operation in (
+            paths["/api/support/ask"]["post"],
+            paths["/api/admin/orders/{id}/delay"]["get"],
+        ):
+            assert operation["security"] == read["security"]
+            assert set(operation["responses"]) == {"200", "401", "403", "404", "422"}
         track = paths["/api/orders/{id}/track"]["get"]
         assert track["security"] == read["security"]
         assert set(track["responses"]["200"]["content"]) == {"text/event-stream"}

@@ -49,7 +49,7 @@ for i = 1, #KEYS - 1 do
     local member, score = ARGV[2*i], ARGV[2*i + 1]
     local received = tonumber(redis.call('HGET', key, 'received_us'))
     if not received or received <= cutoff or redis.call('PTTL', key) < 0 then
-        redis.call('ZREM', KEYS[1], member)
+        if ARGV[#ARGV] == 'prune' then redis.call('ZREM', KEYS[1], member) end
     elseif tonumber(redis.call('ZSCORE', KEYS[1], member)) == tonumber(score) then
         table.insert(live, i)
     end
@@ -91,8 +91,10 @@ async def update_location(
         )
 
 
-async def fresh_members(redis: Redis, scores: dict[UUID, int]) -> set[UUID]:
-    """Return only riders still live at their searched position, pruning stale GEO entries."""
+async def fresh_members(
+    redis: Redis, scores: dict[UUID, int], *, prune: bool = True
+) -> set[UUID]:
+    """Check live positions. Read-only callers can disable stale GEO cleanup."""
     members = list(scores)
     keys = [location_key(rider_id) for rider_id in members]
     args = [
@@ -100,7 +102,13 @@ async def fresh_members(redis: Redis, scores: dict[UUID, int]) -> set[UUID]:
     ]
     async with redis_operation():
         live = await redis.eval(
-            _CHECK, 1 + len(keys), GEO_KEY, *keys, PRESENCE_SECONDS, *args
+            _CHECK,
+            1 + len(keys),
+            GEO_KEY,
+            *keys,
+            PRESENCE_SECONDS,
+            *args,
+            "prune" if prune else "read",
         )
     return {members[index - 1] for index in live}
 
