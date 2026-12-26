@@ -7,6 +7,7 @@ from fastapi import Depends, HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import SecretStr
 
+from app.core.rate_limit import enforce_limit
 from app.modules.actors.models import Actor, Role
 
 ALGORITHM = "HS256"
@@ -54,12 +55,16 @@ async def signed_identity(
     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
 ) -> tuple[UUID, Role]:
     if credentials is None or len(request.headers.getlist("authorization")) != 1:
+        await enforce_limit(request)
         raise unauthorized()
     state = request.app.state
     try:
-        return decode_token(credentials.credentials, state.settings.jwt_secret)
+        identity = decode_token(credentials.credentials, state.settings.jwt_secret)
     except jwt.InvalidTokenError:
+        await enforce_limit(request)
         raise unauthorized() from None
+    await enforce_limit(request, identity[0])
+    return identity
 
 
 Identity = Annotated[tuple[UUID, Role], Depends(signed_identity)]

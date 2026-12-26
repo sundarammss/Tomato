@@ -1,0 +1,10 @@
+# Layer on the disposable evaluation stack after compose.evaluation.yaml.
+x-bonuses: &bonuses
+  ENABLE_RATE_LIMITING: "true"
+  ENABLE_BATCH_DISPATCH: "true"
+  ENABLE_SURGE_ASSIGNMENT: "true"
+services:
+  api:
+    environment: *bonuses
+  worker:
+    environment: *bonuses

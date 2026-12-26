@@ -1,5 +1,6 @@
 import asyncio
 from datetime import datetime, timedelta
+from typing import TYPE_CHECKING
 from uuid import UUID, uuid4
 
 from procrastinate import App
@@ -8,23 +9,26 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.modules.actors.models import Restaurant, Rider, RiderSlot
+from app.modules.dispatch.batching import OFFER_LIFETIME, Pair, find_pair
 from app.modules.dispatch.jobs import (
     ensure_scheduled,
     schedule_dispatch,
     schedule_expiry,
 )
-from app.modules.dispatch.models import HELD, Offer, OfferState
+from app.modules.dispatch.models import HELD, Offer, OfferState, RouteStop
 from app.modules.dispatch.offers import lock_reservation
+from app.modules.dispatch.surge import measured_delay
 from app.modules.orders.models import Order, OrderStatus, PaymentStatus
 from app.modules.orders.service import lock_order
 from app.modules.riders.service import (
     Candidate,
-    available_riders,
     find_candidates,
+    free_slot_counts,
     still_nearest,
 )
 
-OFFER_LIFETIME = timedelta(seconds=30)
+if TYPE_CHECKING:
+    from app.workers import TomatoQueue
 
 
 def dispatchable(order: Order) -> bool:
@@ -48,10 +52,15 @@ async def latest_offer(session: AsyncSession, order_id: UUID) -> Offer | None:
     )
 
 
-async def free_slot(session: AsyncSession, candidate: Candidate) -> RiderSlot | None:
+async def free_slots(
+    session: AsyncSession, candidate: Candidate, count: int
+) -> list[RiderSlot]:
     rider = await session.get(Rider, candidate.rider_id, with_for_update=True)
-    if rider is None or not await available_riders(session, [rider.actor_id]):
-        return None
+    if rider is None:
+        return []
+    counts = await free_slot_counts(session, [rider.actor_id])
+    if counts.get(rider.actor_id, 0) < count:
+        return []
     occupied = (
         select(Offer.id)
         .where(
@@ -61,23 +70,89 @@ async def free_slot(session: AsyncSession, candidate: Candidate) -> RiderSlot | 
         )
         .exists()
     )
-    return await session.scalar(
-        select(RiderSlot)
-        .where(
-            RiderSlot.rider_id == rider.actor_id,
-            RiderSlot.slot_number <= rider.capacity,
-            ~occupied,
+    return list(
+        await session.scalars(
+            select(RiderSlot)
+            .where(
+                RiderSlot.rider_id == rider.actor_id,
+                RiderSlot.slot_number <= rider.capacity,
+                ~occupied,
+            )
+            .order_by(RiderSlot.slot_number)
+            .limit(count)
+            .with_for_update()
         )
-        .order_by(RiderSlot.slot_number)
-        .limit(1)
-        .with_for_update()
     )
+
+
+async def reserve(
+    session: AsyncSession,
+    queue: App,
+    order_id: UUID,
+    slot: RiderSlot,
+    now: datetime,
+    attempt: int,
+    round_no: int,
+) -> Offer:
+    offer = Offer(
+        id=uuid4(),
+        order_id=order_id,
+        rider_id=slot.rider_id,
+        slot_number=slot.slot_number,
+        state=OfferState.PENDING,
+        created_at=now,
+        expires_at=now + OFFER_LIFETIME,
+        attempt=attempt,
+        round_no=round_no,
+    )
+    session.add(offer)
+    await schedule_expiry(session, queue, offer)
+    return offer
+
+
+async def reserve_pair(
+    session: AsyncSession,
+    redis: Redis,
+    queue: App,
+    order_id: UUID,
+    restaurant: Restaurant,
+    candidate: Candidate,
+    pair: Pair,
+) -> bool:
+    ids = sorted([order_id, pair.other])
+    # Both workers see the same lock order even when each began with a different order.
+    for oid in ids:
+        if not await still_waiting(session, oid, 1):
+            return False
+    slots = await free_slots(session, candidate, 2)
+    if len(slots) != 2:
+        return False
+    async with asyncio.timeout(0.25):
+        if not await still_nearest(redis, restaurant, candidate, set()):
+            return False
+        if not await still_nearest(redis, pair.restaurant, pair.candidate, set()):
+            return False
+    now = await session.scalar(select(func.clock_timestamp()))
+    if now > pair.plan.latest_start:
+        return False
+    offers = {
+        oid: await reserve(session, queue, oid, slot, now, 1, 1)
+        for oid, slot in zip(ids, slots, strict=True)
+    }
+    route_id = uuid4()
+    for i, oid in enumerate(pair.plan.sequence, 1):
+        session.add(
+            RouteStop(
+                route_id=route_id, position=i, offer_id=offers[oid].id, pickup=i <= 2
+            )
+        )
+    return True
 
 
 async def dispatch(
     sessions: async_sessionmaker[AsyncSession],
     redis: Redis,
-    queue: App,
+    queue: "TomatoQueue",
     order_id: UUID,
     misses: int = 0,
 ) -> None:
@@ -111,37 +186,55 @@ async def dispatch(
                 round_no += 1
                 candidates = await find_candidates(session, redis, restaurant)
 
+            pair = None
+            if queue.settings.enable_batch_dispatch and candidates and attempt == 1:
+                now = await session.scalar(select(func.clock_timestamp()))
+                pair = await find_pair(
+                    session,
+                    redis,
+                    queue.settings,
+                    order,
+                    restaurant,
+                    candidates[0],
+                    now,
+                )
+
+        if pair:
+            async with sessions.begin() as session:
+                if await reserve_pair(
+                    session, redis, queue, order_id, restaurant, candidates[0], pair
+                ):
+                    return
+
         # Release one unsuccessful candidate's row locks before trying another.
         full = set()
         for candidate in candidates:
             async with sessions.begin() as session:
                 if not await still_waiting(session, order_id, attempt):
                     return
-                slot = await free_slot(session, candidate)
-                if slot is None:
+                slots = await free_slots(session, candidate, 1)
+                if not slots:
                     full.add(candidate.rider_id)
                     continue
                 async with asyncio.timeout(0.25):
                     if not await still_nearest(redis, restaurant, candidate, full):
                         break
                 now = await session.scalar(select(func.clock_timestamp()))
-                offer = Offer(
-                    id=uuid4(),
-                    order_id=order_id,
-                    rider_id=candidate.rider_id,
-                    slot_number=slot.slot_number,
-                    state=OfferState.PENDING,
-                    created_at=now,
-                    expires_at=now + OFFER_LIFETIME,
-                    attempt=attempt,
-                    round_no=round_no,
+                await reserve(
+                    session, queue, order_id, slots[0], now, attempt, round_no
                 )
-                session.add(offer)
-                await schedule_expiry(session, queue, offer)
                 return
 
         else:
             break
+
+    delay = retry_delay(misses)
+    if queue.settings.enable_surge_assignment:
+        async with sessions() as session:
+            now = await session.scalar(select(func.clock_timestamp()))
+            delay = await measured_delay(
+                session, redis, restaurant, order.updated_at, now, delay
+            )
 
     async with sessions.begin() as session:
         if await still_waiting(session, order_id, attempt):
@@ -151,7 +244,7 @@ async def dispatch(
                 schedule_dispatch,
                 queue,
                 order_id,
-                at=now + retry_delay(misses),
+                at=now + delay,
                 misses=min(misses + 1, 2),
             )
 

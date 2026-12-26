@@ -1,4 +1,5 @@
 from datetime import UTC, datetime
+from itertools import pairwise
 from math import ceil
 from typing import Literal
 from uuid import UUID
@@ -21,13 +22,16 @@ def estimate_seconds(
     destination: Point,
     speed_kmh: float,
     road_factor: float,
+    stops: list[Point] | None = None,
 ) -> int | None:
     """Approximate travel time only. Haversine uses (latitude, longitude) in km."""
     if status == OrderStatus.DELIVERED:
         return 0
     if rider is None:
         return None
-    if status == OrderStatus.READY:
+    if stops:
+        km = sum(haversine(a, b) for a, b in pairwise([rider, *stops]))
+    elif status == OrderStatus.READY:
         km = haversine(rider, pickup) + haversine(pickup, destination)
     elif status == OrderStatus.PICKED_UP:
         km = haversine(rider, destination)
@@ -64,7 +68,11 @@ class Snapshot(BaseModel):
 
 
 def snapshot(
-    order: Order, pickup: Point, location: RiderLocation | None, settings: APISettings
+    order: Order,
+    pickup: Point,
+    location: RiderLocation | None,
+    settings: APISettings,
+    stops: list[Point] | None = None,
 ) -> Snapshot:
     active = order.rider_id is not None and order.status not in TERMINAL
     if not active:
@@ -81,6 +89,7 @@ def snapshot(
             (order.delivery_lat, order.delivery_lng),
             settings.eta_speed_kmh,
             settings.eta_road_factor,
+            stops,
         ),
         observed_at=datetime.now(UTC),
         freshness="fresh" if location else "stale" if active else "unavailable",

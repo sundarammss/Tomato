@@ -1,6 +1,4 @@
 import asyncio
-import socket
-import sys
 from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import datetime, timedelta
 from uuid import UUID, uuid4
@@ -19,6 +17,7 @@ from app.modules.tracking.notifications import order_channel
 from app.modules.tracking.service import TrackingFeed
 from tests.dispatch_helpers import (
     accepted,
+    api_server,
     ping,
     ready,
     scenario,
@@ -34,37 +33,8 @@ pytestmark = pytest.mark.integration
 async def stream_server(dispatch_schema):
     # Mutations run on the test API. A separate Uvicorn process must observe
     # them over Redis and serve a real streaming TCP client.
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        url = f"http://127.0.0.1:{sock.getsockname()[1]}"
-        process = await asyncio.create_subprocess_exec(
-            sys.executable,
-            "-m",
-            "uvicorn",
-            "app.main:app",
-            "--fd",
-            str(sock.fileno()),
-            "--no-access-log",
-            "--timeout-graceful-shutdown",
-            "2",
-            pass_fds=(sock.fileno(),),
-        )
-    try:
-        async with httpx.AsyncClient(base_url=url) as probe, asyncio.timeout(15):
-            while process.returncode is None:
-                try:
-                    if (await probe.get("/ready")).status_code == 200:
-                        break
-                except httpx.ConnectError:
-                    pass
-                await asyncio.sleep(0.05)
-            assert process.returncode is None
-        async with worker():
-            yield url
-    finally:
-        if process.returncode is None:
-            process.terminate()
-        await asyncio.wait_for(process.wait(), 10)
+    async with api_server() as url, worker():
+        yield url
 
 
 @pytest.fixture

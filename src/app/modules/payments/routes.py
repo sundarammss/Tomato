@@ -6,6 +6,7 @@ from fastapi.routing import APIRoute
 
 from app.core.http import ErrorResponse
 from app.core.money import DecimalRequest
+from app.core.rate_limit import enforce_limit
 from app.modules.payments.schemas import PaymentNotification
 from app.modules.payments.service import claim_delivery, record_payment
 from app.modules.payments.signature import verify_signature
@@ -18,6 +19,7 @@ class SignedWebhookRoute(APIRoute):
         async def verified(request: Request) -> Response:
             # FastAPI parses body parameters before dependencies. Authenticate the
             # original bytes here and reuse the cached body for decimal JSON parsing.
+            await enforce_limit(request)
             signed = DecimalRequest(request.scope, request.receive)
             settings = request.app.state.settings
             verify_signature(

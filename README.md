@@ -1,6 +1,6 @@
 # Tomato
 
-Tomato is a real-time food delivery backend. FastAPI and a separate Procrastinate worker share PostgreSQL 17 and Redis 7.4. Customers can create orders, retry safely and read their orders. Signed payments unlock restaurant acceptance. Authorized actors can cancel within their allowed window. When restaurants mark orders READY, a worker offers them to nearby available riders. Riders can accept their own offers, pick up orders and complete deliveries. Customers can stream live order status, rider movement and approximate ETA. The optional evaluation endpoint provisions test actors. See [phase evidence](docs/progress.md).
+Tomato is a real-time food delivery backend. FastAPI and a separate Procrastinate worker share PostgreSQL 17 and Redis 7.4. Customers can create orders, retry safely and read their orders. Signed payments unlock restaurant acceptance. Authorized actors can cancel within their allowed window. When restaurants mark orders READY, a worker offers them to nearby available riders. Riders can accept their own offers, pick up orders and complete deliveries. Customers can stream live order status, rider movement and approximate ETA. The optional evaluation endpoint provisions test actors. See [optional bonuses](#optional-bonuses) and [phase evidence](docs/progress.md).
 
 ## First run
 
@@ -76,6 +76,62 @@ The simulator creates one customer per order, one restaurant per 20 orders at a 
 - Client p50/p95 run from the start of the READY request to the first observed offer and successful acceptance. Polling and HTTP delays count. The tracking metric measures connection to first live snapshot. The smoke test separately checks two position changes, ETA updates and the terminal event.
 - The client sees only offers returned by polls and acceptance responses. It counts explicit expiry errors, replacement offers, duplicate successful acceptances and excess visible pending or active orders. The SQL audit checks winners, pending and accepted holds, overlapping reservation intervals, expiry and worker timings independently. It assumes a unique pickup latitude per run and models expired reservations through their deadline. The race tests exercise the actual constraints with separate connections and workers.
 - Use `uv run pytest -q` for the full regression suite. GitHub Actions also runs the real worker races, wall-clock expiry, offline and recovery cases, a clean install, smoke and a small streamed simulation. Local measurements are in [progress](docs/progress.md).
+
+## Optional bonuses
+
+All three switches default to `false`. Set any combination in the private `.env` for the API and worker. On an existing installation, apply migration `0007_route_stops` and recreate both services. Let active pairs finish before switching batching off so riders keep access to their itineraries.
+
+```bash
+docker compose run --rm api uv run --locked --no-dev alembic upgrade head
+docker compose --profile app up -d --force-recreate --no-deps api worker
+```
+
+For an isolated demo, **replace the first line** of the [evaluation recipe](#local-evaluation-and-simulator) with the following array, then run the remaining setup through `alembic check`.
+
+```bash
+dc=(docker compose -p "tomato-bonuses-$$" -f compose.yaml -f compose.evaluation.yaml -f compose.bonuses.yaml)
+```
+
+Use a fresh pickup area. The script makes two orders READY before the rider comes online. It checks the partial itinerary, the live ETA after the second acceptance, both deliveries in stop order and an excessive burst of pings. The log shows the measured retry decisions. The SQL audit counts planned and fully accepted pairs. Run the simulators before cleanup if desired.
+
+```bash
+PAYMENT_WEBHOOK_SECRET=whsec_aiopen_r2_test uv run python scripts/check_bonuses.py --base-url "$url" --latitude 14
+"${dc[@]}" logs worker | grep dispatch_retry
+"${dc[@]}" exec -T postgres sh -c 'psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' < scripts/check_simulation.sql
+"${dc[@]}" --profile app down
+```
+
+### B1 · Shared rate limits
+
+`ENABLE_RATE_LIMITING=true` enables a fixed window in Redis. One Lua operation increments a counter and sets its expiry on the first request. Every API process uses the same key for a signed subject, HTTP method and route template. Changing an order ID or refreshing a token preserves the same allowance. Anonymous traffic uses a hash of the client IP per operation. Configure trusted proxy addresses carefully when forwarding IPs.
+
+| Operation | Requests per window |
+|---|---|
+| Rider location | 60 per 10 seconds |
+| Rider offer polling | 150 per 10 seconds |
+| Customer stream openings | 30 per 10 seconds |
+| Customer support | 12 per minute |
+| Other authenticated operations | 120 per 10 seconds |
+| Evaluation actor creation or invalid credentials | 30 per 10 seconds |
+| Payment webhook | 600 per 10 seconds |
+
+HTTP 429 uses the shared `TOO_MANY_REQUESTS` error and a `Retry-After` header in whole seconds. Rejections do not extend the window. An established SSE connection uses no additional quota. Health, readiness and documentation remain available. Redis errors or a two-second limiter timeout log `rate_limit_unavailable` and let the underlying operation run with its usual authentication and dependency checks. These application limits allow bursts at window boundaries.
+
+### B2 · Two orders on one route
+
+`ENABLE_BATCH_DISPATCH=true` lets the worker combine paid READY orders on their first offer. It considers up to 12 nearby candidates, oldest first, without waiting for new demand. Both pickups must have the same nearest eligible rider within 5 km, with at least two free slots. Pickups can be at most 500 m apart and destinations at most 1.5 km apart.
+
+The worker compares four sequences with both pickups before either delivery. It chooses the shortest feasible sequence for the first compatible partner. Travel to either customer can add at most 1 km versus going directly via that customer's restaurant. The distance budget uses Haversine. Travel time uses the configured ETA speed and road factor. The planner reserves the full 30-second offer window and targets pickup within 10 minutes and delivery within 30 minutes of each READY transition. These are eligibility checks for pairing. An unpaired order still follows ordinary dispatch.
+
+The worker locks both orders in UUID order, then the rider and numbered slots. It rechecks availability, positions and time before committing two offers, two expiry jobs and four stops together. Each offer retains independent acceptance, cancellation, expiry and slot release. If one expires it follows the ordinary retry rules.
+
+Only the signed-in rider can read `GET /api/riders/{id}/routes`. It returns a list of `{route_id, stops}` objects, with each stop containing `order_id`, `action` (`PICKUP` or `DELIVER`), `lat` and `lng`. Only accepted, unfinished stops appear. An empty list means no active paired itinerary. Stop order is guidance for the rider. The existing status endpoint enforces pickup before delivery independently for each order. Tracking and support use the remaining route through the customer's own stop. They never return the peer's order ID or planned stops.
+
+### B3 · Surge-aware retries
+
+`ENABLE_SURGE_ASSIGNMENT=true` adapts worker retries after a search misses. Within 5 km of the pickup, demand counts paid, unassigned orders that became READY in the last 60 seconds and have no held offer. Supply counts free slots on registered riders with a fresh Redis position. The normal 250, 500 and 1,000 ms backoff doubles with zero supply, halves when demand exceeds positive supply and stays unchanged otherwise. Retry delays stay between 125 ms and one second. After 30 seconds of waiting, a 250 ms ceiling protects older orders, including those outside a hotspot.
+
+The structured `dispatch_retry` event records demand, free slots, age, base delay and selected delay. Surge preserves distance ranking, capacity, search radius and offer expiry. To compare scheduled PostgreSQL jobs with identical demand and supply and only the flag changed, run `uv run pytest -q tests/test_bonus_integration.py -k surge`.
 
 ## Upgrade from P01, P02 or P03
 
@@ -288,7 +344,7 @@ PYTHON
 ```
 
 - `GET /api/riders/{id}/offers` requires the matching rider JWT. It returns 200 with `{"offers":[{"offer_id":"…","order_id":"…"}]}` or `{"offers":[]}`. The database clock filters expired offers even if the worker is down. Missing credentials return 401, the wrong role or rider returns 403, and invalid UUIDs return 422.
-- The worker rechecks fresh presence and the distance ranking before reserving a slot. If a ping changes the result, it releases the row locks, searches again and defers to the queue after three unstable attempts. The worker reserves a numbered slot for 30 seconds. A pending offer grants no order read access. On timeout, the worker tries an untried rider first. If nobody qualifies it waits 250 ms, then 500 ms, then at most one second between scheduled attempts. A new round can reuse riders after exhausting the current round. Restaurant or admin cancellation releases a pending slot immediately. Cancel the demo order with `{"status":"CANCELLED"}` to stop retries.
+- The worker rechecks fresh presence and the distance ranking before reserving a slot. If a ping changes the result, it releases the row locks, searches again and defers to the queue after three unstable attempts. The worker reserves a numbered slot for 30 seconds. A pending offer grants no order read access. On timeout, the worker tries an untried rider first. By default, if nobody qualifies it waits 250 ms, then 500 ms, then at most one second between scheduled attempts. A new round can reuse riders after exhausting the current round. Restaurant or admin cancellation releases a pending slot immediately. Cancel the demo order with `{"status":"CANCELLED"}` to stop retries.
 - Workers poll for due jobs every 200 ms, use four concurrent jobs by default and retry failures with increasing delays. Every five seconds a periodic task checks [stalled jobs](https://procrastinate.readthedocs.io/en/stable/howto/production/retry_stalled_jobs.html), missing dispatch work and overdue offers. Heartbeats run every three seconds with a 15-second stall threshold. Queueing locks coalesce pending repairs. See [measured results](docs/progress.md#p06--ready-offers-expiry-and-worker-recovery).
 
 ## Accept an offer and deliver
@@ -369,7 +425,7 @@ tracker=$!
 
 Wait for `event: snapshot`, run the delivery example, then use `wait "$tracker"`. Run the stream command again after delivery to receive the final snapshot and exit. For a standalone test with HTTPX-SSE, Uvicorn and a worker, use `uv run pytest -q -s tests/test_tracking_integration.py -k live_delivery`.
 
-Each SSE event contains the complete current view. The event name is `snapshot` on connection, `status` on a stage change, `assignment` when a rider accepts or `location` on movement or expiry. ETA updates travel with the event that caused them. For example, an unassigned order looks like this.
+Each SSE event contains the complete current view. The event name is `snapshot` on connection, `status` on a stage change, `assignment` when a rider accepts or `location` on movement, expiry or a change in route ETA. ETA updates travel with the event that caused them. For example, an unassigned order looks like this.
 
 ```text
 event: status
@@ -377,7 +433,7 @@ data: {"order_id":"<order UUID>","status":"READY","rider_id":null,"location":nul
 ```
 
 - `observed_at` is the UTC snapshot time. A `fresh` rider location contains numeric `lat` and `lng`. An assigned rider with missing or expired presence is `stale`. Unassigned and terminal orders have `unavailable` location. Both cases hide coordinates. A pending offer reveals no rider.
-- Approximate travel time is the Haversine distance in km multiplied by `ETA_ROAD_FACTOR` (default 1.3, range 1–10), divided by `ETA_SPEED_KMH` (default 25, range 1–200) and rounded up to whole seconds after conversion. Before pickup the route goes via the restaurant. After pickup it goes directly to the destination. The estimate excludes preparation, stops and traffic. Unknown and cancelled ETAs are null. Delivery returns zero.
+- Approximate travel time is the Haversine distance in km multiplied by `ETA_ROAD_FACTOR` (default 1.3, range 1–10), divided by `ETA_SPEED_KMH` (default 25, range 1–200) and rounded up to whole seconds after conversion. A single delivery goes via the restaurant before pickup and directly to the destination after pickup. A paired delivery includes remaining accepted stops through the customer's destination. The estimate excludes preparation, dwell time and traffic. Unknown and cancelled ETAs are null. Delivery returns zero.
 - Redis Pub/Sub carries change signals. A transient Redis presence failure triggers up to two additional tracking reads before a stream closes. Each retry reads fresh data outside any database transaction. The server refreshes from PostgreSQL and Redis on notification and every five idle seconds to catch expiry or missed updates. Rapid pings can coalesce. Reconnect for current state. There is no historical replay. DELIVERED and CANCELLED send a final state and close the connection.
 - [FastAPI SSE](https://fastapi.tiangolo.com/tutorial/server-sent-events/) sends idle comment heartbeats about every 15 seconds and sets `Cache-Control: no-cache` and `X-Accel-Buffering: no`. Keep buffering disabled on any intermediary.
 - Standard JSON errors apply before streaming. Invalid credentials return 401, other roles 403, an unrelated or missing order 404 and an invalid UUID 422. A failed Redis subscription returns 503. If tracking fails midstream, reconnect to recover.
@@ -486,7 +542,7 @@ docker compose logs --tail 20 worker
 
 ## Schema changes
 
-Run `uv run alembic upgrade head` for application migrations and `uv run alembic check` to check for pending changes. Revision `0001_actors` creates actors, restaurants, riders and rider slots. Revision `0002_orders` adds orders, history and customer-scoped idempotency keys. Revision `0003_payment_events` adds provider receipts and limits each order to one applied payment. Revision `0004_offers` adds offer history and exclusive order and rider slot reservations. Revision `0005_assignment_event` links the unique assignment event on an order to its winning offer. Revision `0006_payment_deliveries` stores a unique digest for each verified delivery in strict replay mode. Alembic limits reflection to registered application tables. Review explicit table removals when writing migrations.
+Run `uv run alembic upgrade head` for application migrations and `uv run alembic check` to check for pending changes. Revision `0001_actors` creates actors, restaurants, riders and rider slots. Revision `0002_orders` adds orders, history and customer-scoped idempotency keys. Revision `0003_payment_events` adds provider receipts and limits each order to one applied payment. Revision `0004_offers` adds offer history and exclusive order and rider slot reservations. Revision `0005_assignment_event` links the unique assignment event on an order to its winning offer. Revision `0006_payment_deliveries` stores a unique digest for each verified delivery in strict replay mode. Revision `0007_route_stops` stores paired stops and indexes waiting orders by timestamp and ID. Alembic limits reflection to registered application tables. Review explicit table removals when writing migrations.
 
 For a **Procrastinate upgrade**, record the installed schema version (3.12.0 on this fresh install) and back up the database. Follow the [upstream migration procedure](https://github.com/procrastinate-org/procrastinate/blob/3.12.0/docs/howto/production/migrations.md). Stop all API and worker processes. With the target release installed locally, list the bundled SQL files.
 
@@ -510,6 +566,8 @@ uv lock --check
 uv run ruff check .
 uv run ruff format --check .
 uv run pytest -q
+ENABLE_RATE_LIMITING=true ENABLE_BATCH_DISPATCH=true ENABLE_SURGE_ASSIGNMENT=true uv run pytest -q
+uv run pytest -q tests/test_bonuses.py tests/test_bonus_integration.py
 ```
 
 Run `uv run pytest -q tests/test_payments_integration.py` for P04 payment and acceptance races or `uv run pytest -q tests/test_orders_integration.py -k twenty` for the P03 race demonstration. Use `uv run pytest -q tests/test_actors_integration.py` for the P02 walkthrough, `uv run pytest -q tests/test_integration.py` for the P01 transaction demo or `uv run pytest -q -m "not integration"` for unit tests alone. Integration requires a working Docker daemon and permission to start Testcontainers. It starts isolated PostgreSQL and Redis containers and runs migrations and a real one-shot CLI worker. No running development stack is required.

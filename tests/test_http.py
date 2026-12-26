@@ -16,6 +16,8 @@ async def test_public_endpoints_without_dependencies():
             redis_url="redis://localhost",
             jwt_secret="x" * 64,
             enable_eval_routes=False,
+            enable_rate_limiting=False,
+            enable_batch_dispatch=False,
             payment_webhook_secret=None,
         )
     )

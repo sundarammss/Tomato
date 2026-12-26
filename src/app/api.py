@@ -6,7 +6,7 @@ from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.core.config import APISettings
-from app.core.http import install_http_handlers
+from app.core.http import ErrorResponse, install_http_handlers
 from app.infrastructure.database import create_engine
 from app.modules import health
 from app.modules.actors import routes as actors
@@ -47,11 +47,23 @@ def create_app(settings: APISettings) -> FastAPI:
     app.state.settings = settings
     install_http_handlers(app)
     app.include_router(health.router)
-    app.include_router(orders.router)
-    app.include_router(payments.router)
-    app.include_router(riders.router)
-    app.include_router(tracking.router)
-    app.include_router(support.router)
+    routes = [
+        orders.router,
+        payments.router,
+        riders.router,
+        tracking.router,
+        support.router,
+    ]
     if settings.enable_eval_routes:
-        app.include_router(actors.router)
+        routes.append(actors.router)
+    if settings.enable_batch_dispatch:
+        routes.append(riders.batch_router)
+    responses = {}
+    if settings.enable_rate_limiting:
+        responses[429] = {
+            "model": ErrorResponse,
+            "headers": {"Retry-After": {"schema": {"type": "integer"}}},
+        }
+    for router in routes:
+        app.include_router(router, responses=responses)
     return app

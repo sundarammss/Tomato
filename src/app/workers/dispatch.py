@@ -1,4 +1,5 @@
 from datetime import datetime
+from typing import TYPE_CHECKING
 from uuid import UUID
 
 import procrastinate
@@ -7,8 +8,11 @@ from app.modules.dispatch.jobs import DISPATCH, EXPIRE, QUEUE, RECONCILE
 from app.modules.dispatch.recovery import reconcile
 from app.modules.dispatch.service import dispatch, expire_offer
 
+if TYPE_CHECKING:
+    from app.workers import TomatoQueue
 
-def register_dispatch(queue: procrastinate.App) -> None:
+
+def register_dispatch(queue: "TomatoQueue") -> None:
     retry = procrastinate.RetryStrategy(max_attempts=5, wait=1, linear_wait=1)
 
     @queue.task(name=DISPATCH, queue=QUEUE, pass_context=True, retry=retry)

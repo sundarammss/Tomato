@@ -27,7 +27,9 @@ class Candidate:
     unavailable: frozenset[UUID]
 
 
-async def available_riders(session: AsyncSession, ids: Collection[UUID]) -> set[UUID]:
+async def free_slot_counts(
+    session: AsyncSession, ids: Collection[UUID]
+) -> dict[UUID, int]:
     """Count both held slots and assignments without a corresponding hold."""
     held = (
         select(func.count(Offer.id))
@@ -50,7 +52,7 @@ async def available_riders(session: AsyncSession, ids: Collection[UUID]) -> set[
         .scalar_subquery()
     )
     query = (
-        select(Rider.actor_id)
+        select(Rider.actor_id, func.count(RiderSlot.slot_number) - held - assigned)
         .join(Actor, Actor.id == Rider.actor_id)
         .join(RiderSlot, RiderSlot.rider_id == Rider.actor_id)
         .where(
@@ -59,9 +61,12 @@ async def available_riders(session: AsyncSession, ids: Collection[UUID]) -> set[
             RiderSlot.slot_number <= Rider.capacity,
         )
         .group_by(Rider.actor_id)
-        .having(func.count(RiderSlot.slot_number) > held + assigned)
     )
-    return set(await session.scalars(query))
+    return {rider: free for rider, free in await session.execute(query) if free > 0}
+
+
+async def available_riders(session: AsyncSession, ids: Collection[UUID]) -> set[UUID]:
+    return set(await free_slot_counts(session, ids))
 
 
 async def find_candidates(
@@ -129,7 +134,9 @@ def member_id(member: str | bytes) -> UUID | None:
         return None
 
 
-async def nearby(redis: Redis, restaurant: Restaurant, radius_km: float, count: int):
+async def nearby(
+    redis: Redis, restaurant: Restaurant, radius_km: float, count: int | None
+):
     async with redis_operation():
         return await redis.geosearch(
             GEO_KEY,

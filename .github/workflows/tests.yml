@@ -9,6 +9,14 @@ jobs:
   tests:
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        bonuses: ["false", "true"]
+    env:
+      ENABLE_RATE_LIMITING: ${{ matrix.bonuses }}
+      ENABLE_BATCH_DISPATCH: ${{ matrix.bonuses }}
+      ENABLE_SURGE_ASSIGNMENT: ${{ matrix.bonuses }}
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
@@ -24,6 +32,9 @@ jobs:
           umask 077
           printf 'POSTGRES_PASSWORD=%s\nJWT_SECRET=%s\n' "$(openssl rand -hex 24)" "$(openssl rand -hex 32)" > .env
           dc=(docker compose -p tomato-ci -f compose.yaml -f compose.evaluation.yaml)
+          if [[ "$ENABLE_BATCH_DISPATCH" == true ]]; then
+            dc+=(-f compose.bonuses.yaml)
+          fi
           trap '"${dc[@]}" --profile app down' EXIT
           "${dc[@]}" up -d --wait
           "${dc[@]}" run --rm api uv run --locked --no-dev alembic upgrade head
@@ -34,4 +45,7 @@ jobs:
           "${dc[@]}" exec -T api uv run --locked --no-dev alembic upgrade head
           "${dc[@]}" exec -T api uv run --locked --no-dev alembic check
           uv run python scripts/smoke.py --base-url "$url"
+          if [[ "$ENABLE_BATCH_DISPATCH" == true ]]; then
+            uv run python scripts/check_bonuses.py --base-url "$url" --latitude 15
+          fi
           uv run python scripts/simulator.py --base-url "$url" --latitude 14 --orders 8 --riders 4 --track

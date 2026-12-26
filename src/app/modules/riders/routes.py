@@ -14,6 +14,7 @@ from app.modules.actors.auth import (
 from app.modules.actors.models import Actor, Role
 from app.modules.dispatch.acceptance import accept_offer
 from app.modules.dispatch.offers import actor_and_pending_offers
+from app.modules.dispatch.routes import RiderRoute, active_routes, route_peer
 from app.modules.orders.schemas import OrderResponse
 from app.modules.riders.presence import update_location
 from app.modules.riders.schemas import (
@@ -83,6 +84,32 @@ async def accept(
         order, changed = await accept_offer(
             session, request.app.state.redis, actor.id, offerId
         )
+        peer = (
+            await route_peer(session, order.id)
+            if changed and request.app.state.settings.enable_batch_dispatch
+            else None
+        )
     if changed:
         await notify_order(request.app.state.redis, order.id)
+        if peer:
+            await notify_order(request.app.state.redis, peer)
     return OrderResponse.from_order(order)
+
+
+batch_router = APIRouter(
+    prefix="/api/riders",
+    tags=["Riders"],
+    responses={code: {"model": ErrorResponse} for code in (401, 403, 422)},
+)
+
+
+@batch_router.get("/{id}/routes")
+async def routes(
+    request: Request,
+    id: UUID,
+    actor: Annotated[Actor, Depends(require_roles(Role.RIDER))],
+) -> list[RiderRoute]:
+    """Remaining accepted stops on the signed-in rider's two-order routes."""
+    require_self(actor, id)
+    async with request.app.state.sessions() as session:
+        return await active_routes(session, id)

@@ -43,6 +43,12 @@ class Order(Base):
         CheckConstraint("delivery_lng BETWEEN -180 AND 180", name="delivery_lng_range"),
         UniqueConstraint("customer_id", "id", name="order_owner"),
         Index("ix_orders_restaurant_status", "restaurant_id", "status"),
+        Index(
+            "ix_waiting_orders",
+            "updated_at",
+            "id",
+            postgresql_where=text("status = 'READY' AND rider_id IS NULL"),
+        ),
     )
 
     id: Mapped[UUID] = mapped_column(primary_key=True)

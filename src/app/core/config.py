@@ -16,6 +16,11 @@ class Settings(BaseSettings):
     queue_database_url: SecretStr
     redis_url: SecretStr
     enable_eval_routes: bool = False
+    enable_rate_limiting: bool = False
+    enable_batch_dispatch: bool = False
+    enable_surge_assignment: bool = False
+    eta_speed_kmh: float = Field(default=25, ge=1, le=200, allow_inf_nan=False)
+    eta_road_factor: float = Field(default=1.3, ge=1, le=10, allow_inf_nan=False)
 
     @model_validator(mode="after")
     def validate_urls(self) -> Self:
@@ -43,8 +48,6 @@ class Settings(BaseSettings):
 
 
 class APISettings(Settings):
-    eta_speed_kmh: float = Field(default=25, ge=1, le=200, allow_inf_nan=False)
-    eta_road_factor: float = Field(default=1.3, ge=1, le=10, allow_inf_nan=False)
     openrouter_api_key: SecretStr | None = None
     openrouter_base_url: HttpUrl = "https://openrouter.ai/api/v1"
     openrouter_model: str = Field(

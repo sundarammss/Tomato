@@ -130,7 +130,15 @@ async def test_evaluation_contract_and_identity(api):
                 .order_by(RiderSlot.slot_number)
             )
             assert slots.all() == [1, 2]
-    assert await state.redis.dbsize() == 0
+    # Actor provisioning never creates rider presence. With throttling on,
+    # only expiring request counters may exist in this fresh database.
+    keys = [key async for key in state.redis.scan_iter()]
+    if state.settings.enable_rate_limiting:
+        assert len(keys) == 5
+        for key in keys:
+            assert key.startswith(b"tomato:limit:") and await state.redis.pttl(key) > 0
+    else:
+        assert not keys
     with pytest.raises(IntegrityError):
         async with state.sessions.begin() as session:
             session.add(RiderSlot(rider_id=rider_id, slot_number=1))

@@ -4,19 +4,33 @@ from uuid import UUID
 
 from redis.asyncio import Redis
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import APISettings
 from app.core.errors import DomainError
 from app.modules.actors.models import Restaurant
+from app.modules.dispatch.routes import route_to_drop
 from app.modules.orders.models import Order
 from app.modules.riders.presence import current_location, location_key
 from app.modules.riders.schemas import RiderLocation
-from app.modules.tracking.domain import TERMINAL, Snapshot, snapshot
+from app.modules.tracking.domain import TERMINAL, Point, Snapshot, snapshot
 from app.modules.tracking.notifications import order_channel, subscribe
 
 # Pub/Sub is lossy. This also detects presence expiry during complete silence.
 REFRESH_SECONDS = 5
+
+
+async def order_snapshot(
+    session: AsyncSession,
+    order: Order,
+    pickup: Point,
+    location: RiderLocation | None,
+    settings: APISettings,
+) -> Snapshot:
+    stops = None
+    if settings.enable_batch_dispatch and location and order.status not in TERMINAL:
+        stops = await route_to_drop(session, order)
+    return snapshot(order, pickup, location, settings, stops)
 
 
 async def tracking_location(redis: Redis, rider_id: UUID) -> RiderLocation | None:
@@ -83,11 +97,13 @@ class TrackingFeed:
                         )
                     )
                 ).one_or_none()
-            if row is None:
-                raise DomainError(404, "ORDER_NOT_FOUND", "Order not found.")
-            order, lat, lng = row
-            if order.status in TERMINAL or order.rider_id == self.bound_rider:
-                return snapshot(order, (lat, lng), point, self.settings)
+                if row is None:
+                    raise DomainError(404, "ORDER_NOT_FOUND", "Order not found.")
+                order, lat, lng = row
+                if order.status in TERMINAL or order.rider_id == self.bound_rider:
+                    return await order_snapshot(
+                        session, order, (lat, lng), point, self.settings
+                    )
             # P07 permits one assignment per order. Cancellation and delivery
             # end the stream. A pending offer never installs a rider listener.
             if self.bound_rider is not None:

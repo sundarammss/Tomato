@@ -47,7 +47,7 @@ class TomatoQueue(procrastinate.App):
             await super().run_worker_async(additional_context=context, **kwargs)
 
 
-def create_queue(settings: Settings) -> procrastinate.App:
+def create_queue(settings: Settings) -> TomatoQueue:
     """Build the same task registry in the API and the CLI worker."""
     queue = TomatoQueue(settings)
     register_dispatch(queue)

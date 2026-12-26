@@ -9,6 +9,7 @@ from app.core.http import ErrorResponse
 from app.core.money import DecimalRequest
 from app.modules.actors.auth import current_actor, require_roles
 from app.modules.actors.models import Actor, Role
+from app.modules.dispatch.routes import route_peer
 from app.modules.orders import service
 from app.modules.orders.schemas import OrderCreate, OrderResponse, StatusChange
 from app.modules.tracking.notifications import notify_order
@@ -88,6 +89,15 @@ async def change_status(
         order, changed = await service.change_status(
             session, actor, id, payload.status, request.app.state.queue
         )
+        peer = None
+        if (
+            changed
+            and request.app.state.settings.enable_batch_dispatch
+            and payload.status in ("CANCELLED", "PICKED_UP", "DELIVERED")
+        ):
+            peer = await route_peer(session, order.id)
     if changed:
         await notify_order(request.app.state.redis, order.id)
+        if peer:
+            await notify_order(request.app.state.redis, peer)
     return OrderResponse.from_order(order)

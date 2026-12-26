@@ -81,3 +81,19 @@ class Offer(Base):
     accepted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     attempt: Mapped[int]
     round_no: Mapped[int]
+
+
+class RouteStop(Base):
+    """Immutable plan. The active itinerary filters by current offer and order state."""
+
+    __tablename__ = "route_stops"
+    __table_args__ = (
+        CheckConstraint("position BETWEEN 1 AND 4", name="route_position"),
+        CheckConstraint("pickup = (position <= 2)", name="route_pickups_first"),
+        UniqueConstraint("offer_id", "pickup", name="uq_offer_stop"),
+    )
+
+    route_id: Mapped[UUID] = mapped_column(primary_key=True)
+    position: Mapped[int] = mapped_column(primary_key=True)
+    offer_id: Mapped[UUID] = mapped_column(ForeignKey("offers.id"))
+    pickup: Mapped[bool]

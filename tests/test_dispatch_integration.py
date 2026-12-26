@@ -323,12 +323,15 @@ async def test_reconciliation_and_stalled_worker_recovery(running_api):
     rider = actors["riders"][0]
     await ping(client, rider, 27)
     stranded, overdue, stalled = [await accepted(api) for _ in range(3)]
-    for order in (stranded, overdue, stalled):
+    # Reserve the overdue offer before putting the other orders in READY.
+    # Otherwise a compatible stranded order can legitimately share its route.
+    await ready(api, overdue)
+    await run_dispatch(app, overdue)
+    for order in (stranded, stalled):
         await ready(api, order)
     for order in (stranded, overdue):
         (job,) = await queued(sessions, "dispatch:" + order["id"])
         assert await manager.cancel_job_by_id_async(job)
-    await run_dispatch(app, overdue)
     (pending,) = await attempts(sessions, overdue)
     expiry_key = f"expire:{pending.id}"
     (job,) = await queued(sessions, expiry_key)

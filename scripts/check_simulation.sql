@@ -49,3 +49,19 @@ SELECT pickup_lat, count(*) AS first_offers,
        round(percentile_cont(0.95) WITHIN GROUP (ORDER BY offer_ms)) AS offer_p95_ms,
        round(percentile_cont(0.95) WITHIN GROUP (ORDER BY assignment_ms)) AS first_accept_p95_ms
 FROM delays GROUP BY pickup_lat ORDER BY pickup_lat;
+
+-- Four stops and two distinct orders with one rider per persisted pair.
+WITH routes AS (
+  SELECT s.route_id, min(r.pickup_lat) AS pickup_lat, count(*) AS stops,
+         count(DISTINCT f.order_id) AS orders, count(DISTINCT f.rider_id) AS riders,
+         count(DISTINCT f.order_id) FILTER (WHERE f.accepted_at IS NOT NULL) AS accepted
+  FROM route_stops s
+  JOIN offers f ON f.id = s.offer_id
+  JOIN orders o ON o.id = f.order_id
+  JOIN restaurants r ON r.actor_id = o.restaurant_id
+  GROUP BY s.route_id
+)
+SELECT pickup_lat, count(*) AS planned_pairs,
+       count(*) FILTER (WHERE accepted = 2) AS accepted_pairs,
+       count(*) FILTER (WHERE stops <> 4 OR orders <> 2 OR riders <> 1) AS invalid_pairs
+FROM routes GROUP BY pickup_lat ORDER BY pickup_lat;

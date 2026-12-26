@@ -16,7 +16,8 @@ from app.modules.riders.presence import current_location
 from app.modules.riders.service import find_candidates
 from app.modules.support.delay import classify, evidence_for, needs_supply_check
 from app.modules.support.schemas import DelayReport, OrderFacts, Tool, TrackingFacts
-from app.modules.tracking.domain import TERMINAL, snapshot
+from app.modules.tracking.domain import TERMINAL
+from app.modules.tracking.service import order_snapshot
 
 
 @dataclass(frozen=True)
@@ -45,7 +46,7 @@ class OrderTools:
             if Tool.TRACKING not in calls and Tool.DELAY not in calls:
                 return facts
             restaurant = await session.get_one(Restaurant, order.restaurant_id)
-            tracking = await self.tracking_eta(facts, order, restaurant)
+            tracking = await self.tracking_eta(session, facts, order, restaurant)
             if Tool.DELAY in calls:
                 return await self.delay_evidence(session, tracking, restaurant)
             return tracking
@@ -61,6 +62,7 @@ class OrderTools:
 
     async def tracking_eta(
         self,
+        session: AsyncSession,
         facts: OrderFacts,
         order: Order,
         restaurant: Restaurant,
@@ -75,7 +77,8 @@ class OrderTools:
                 return TrackingFacts(
                     **facts.model_dump(), eta_seconds=None, freshness="unknown"
                 )
-        view = snapshot(
+        view = await order_snapshot(
+            session,
             order,
             (restaurant.pickup_lat, restaurant.pickup_lng),
             point,
