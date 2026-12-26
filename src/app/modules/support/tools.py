@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.core.config import APISettings
 from app.core.errors import DomainError
 from app.modules.actors.models import Actor, Restaurant
+from app.modules.dispatch.models import Offer, OfferState
 from app.modules.dispatch.service import latest_offer
 from app.modules.orders.models import Order, OrderEvent
 from app.modules.orders.service import read_order
@@ -105,6 +106,13 @@ class OrderTools:
         )
         latest = await latest_offer(session, self.order_id)
         evidence = evidence_for(facts, stage, latest, self.settings)
+        if latest:
+            evidence.expired_offers = await session.scalar(
+                select(func.count(Offer.id)).where(
+                    Offer.order_id == self.order_id,
+                    Offer.state == OfferState.EXPIRED,
+                )
+            )
         if needs_supply_check(facts, evidence):
             try:
                 candidates = await find_candidates(

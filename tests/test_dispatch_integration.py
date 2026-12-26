@@ -196,10 +196,16 @@ async def test_competing_dispatches_recheck_slot_and_fall_back(
     barrier = asyncio.Barrier(4)
     original = service.find_candidates
 
+    initial_reads = 0
+
     async def simultaneous(*args, **kwargs):
+        nonlocal initial_reads
         result = await original(*args, **kwargs)
-        assert result[0].rider_id == UUID(near["id"])
-        await barrier.wait()
+        # Synchronize initial searches only. A losing worker must rank again.
+        if initial_reads < 4:
+            initial_reads += 1
+            assert result[0].rider_id == UUID(near["id"])
+            await barrier.wait()
         return result
 
     with monkeypatch.context() as patch:
@@ -528,3 +534,67 @@ async def test_continuous_movement_requeues_without_skipping_nearest(
     assert (
         await status(client, order, actors["restaurants"][0], "CANCELLED")
     ).status_code == 200
+
+
+@pytest.mark.parametrize("bonuses", [False, True])
+@pytest.mark.parametrize("occupy_b", [False, True])
+async def test_fallback_rechecks_closer_released_capacity(
+    running_api, monkeypatch, bonuses, occupy_b
+):
+    """C should never win because either A or B is closer and free at every instant."""
+    app, client = running_api
+    for switch in (
+        "enable_rate_limiting",
+        "enable_batch_dispatch",
+        "enable_surge_assignment",
+    ):
+        monkeypatch.setattr(app.state.settings, switch, bonuses)
+    lat = 61 + 2 * int(bonuses) + int(occupy_b)
+    first = await scenario(running_api, lat, capacity=1)
+    other = await scenario(running_api, lat + 0.01, capacity=1)
+    a, b = first[2]["riders"]
+    c = other[2]["riders"][0]
+    for rider, offset in [(a, 0.001), (b, 0.01), (c, 0.02)]:
+        await ping(client, rider, lat + offset)
+
+    # A starts full. The real Redis/SQL search must rank B ahead of C.
+    hold = await accepted(first)
+    await ready(first, hold)
+    await run_dispatch(app, hold)
+    assert (await offers(client, a))[0]["order_id"] == hold["id"]
+    target = await accepted(first)
+    await ready(first, target)
+    compete = await accepted(other)
+    await ready(other, compete)
+    original = service.find_candidates
+    searched = asyncio.Event()
+    resume = asyncio.Event()
+
+    async def pause(*args, **kwargs):
+        results = await original(*args, **kwargs)
+        if not searched.is_set():
+            assert [x.rider_id for x in results] == [UUID(b["id"]), UUID(c["id"])]
+            searched.set()
+            await resume.wait()
+        return results
+
+    # Pause only the first search. No candidate, slot or position is fabricated.
+    monkeypatch.setattr(service, "find_candidates", pause)
+    async with asyncio.timeout(10), asyncio.TaskGroup() as tasks:
+        tasks.create_task(run_dispatch(app, target))
+        await searched.wait()
+        # A frees up first. Optionally have a different pickup take B too.
+        cancel = await status(client, hold, first[2]["restaurants"][0], "CANCELLED")
+        assert cancel.status_code == 200
+        assert await offers(client, a) == []
+        if occupy_b:
+            await run_dispatch(app, compete)
+            assert (await offers(client, b))[0]["order_id"] == compete["id"]
+        resume.set()
+
+    observed = [
+        label
+        for label, r in zip("ABC", (a, b, c), strict=True)
+        if any(o["order_id"] == target["id"] for o in await offers(client, r))
+    ]
+    assert observed == ["A"]

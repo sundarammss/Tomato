@@ -56,6 +56,7 @@ class Evidence(BaseModel):
     offer_attempt: int | None
     offer_state: OfferState | None
     offer_expires_at: datetime | None
+    expired_offers: int = 0
     eligible_rider_found: bool | None = None
 
 

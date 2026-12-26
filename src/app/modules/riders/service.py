@@ -23,8 +23,7 @@ class Candidate:
     rider_id: UUID
     distance_km: float
     geo_score: int
-    search_count: int
-    unavailable: frozenset[UUID]
+    free_slots: int
 
 
 async def free_slot_counts(
@@ -65,10 +64,6 @@ async def free_slot_counts(
     return {rider: free for rider, free in await session.execute(query) if free > 0}
 
 
-async def available_riders(session: AsyncSession, ids: Collection[UUID]) -> set[UUID]:
-    return set(await free_slot_counts(session, ids))
-
-
 async def find_candidates(
     session: AsyncSession,
     redis: Redis,
@@ -85,10 +80,10 @@ async def find_candidates(
     if abs(restaurant.pickup_lat) > MAX_LATITUDE:
         return []
 
-    count = max(PAGE_SIZE, limit)
+    # Read past the requested limit for ties without re-reading a full page.
+    count = max(PAGE_SIZE, limit + 1)
     while True:
         hits = await nearby(redis, restaurant, radius_km, count)
-        unavailable = set(exclude)
         candidates = []
         # Bound each SQL query and Redis script even when the radius is crowded.
         for batch in batched(hits, 256):
@@ -102,12 +97,11 @@ async def find_candidates(
                 distances[rider_id] = distance
             if not scores:
                 continue
-            available = await available_riders(session, scores.keys())
-            unavailable.update(scores.keys() - available)
+            available = await free_slot_counts(session, scores.keys())
             fresh = await fresh_members(redis, scores, prune=prune)
             candidates.extend(
-                (distances[rider_id], rider_id, scores[rider_id])
-                for rider_id in available & fresh
+                (distances[rider_id], rider_id, scores[rider_id], available[rider_id])
+                for rider_id in available.keys() & fresh
                 if rider_id not in exclude
             )
 
@@ -117,12 +111,11 @@ async def find_candidates(
         if len(hits) < count or (
             len(candidates) >= limit and candidates[limit - 1][0] < hits[-1][1]
         ):
-            blocked = frozenset(unavailable)
             return [
-                Candidate(rider, dist, score, count, blocked)
-                for dist, rider, score in candidates[:limit]
+                Candidate(rider, dist, score, slots)
+                for dist, rider, score, slots in candidates[:limit]
             ]
-        count *= 2
+        count = max(count * 2, 128)
 
 
 def member_id(member: str | bytes) -> UUID | None:
@@ -149,25 +142,3 @@ async def nearby(
             withdist=True,
             withhash=True,
         )
-
-
-async def still_nearest(
-    redis: Redis, restaurant: Restaurant, candidate: Candidate, full: set[UUID]
-) -> bool:
-    """Recheck the GEO prefix against the SQL eligibility snapshot before reserving."""
-    if not await fresh_members(redis, {candidate.rider_id: candidate.geo_score}):
-        return False
-    hits = await nearby(redis, restaurant, DEFAULT_RADIUS_KM, candidate.search_count)
-    # A different rider may have overtaken us or entered the radius. Unknown
-    # entrants require a new SQL eligibility read outside the row locks.
-    best = min(
-        (
-            (distance, rider, score)
-            for name, distance, score in hits
-            if (rider := member_id(name)) is not None
-            and rider not in candidate.unavailable
-            and rider not in full
-        ),
-        default=None,
-    )
-    return best == (candidate.distance_km, candidate.rider_id, candidate.geo_score)

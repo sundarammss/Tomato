@@ -77,6 +77,22 @@ The simulator creates one customer per order, one restaurant per 20 orders at a 
 - The client sees only offers returned by polls and acceptance responses. It counts explicit expiry errors, replacement offers, duplicate successful acceptances and excess visible pending or active orders. The SQL audit checks winners, pending and accepted holds, overlapping reservation intervals, expiry and worker timings independently. It assumes a unique pickup latitude per run and models expired reservations through their deadline. The race tests exercise the actual constraints with separate connections and workers.
 - Use `uv run pytest -q` for the full regression suite. GitHub Actions also runs the real worker races, wall-clock expiry, offline and recovery cases, a clean install, smoke and a small streamed simulation. Local measurements are in [progress](docs/progress.md).
 
+### Measure a concentrated burst
+
+Run this on the isolated stack above after readiness, in a fresh area without other clients. Use the same load settings for each configuration and let the previous run finish first.
+
+```bash
+since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+PAYMENT_WEBHOOK_SECRET=whsec_aiopen_r2_test uv run python scripts/simulator.py \
+  --base-url "$url" --latitude 22 --orders 200 --riders 100 --capacity 2 --seed 42
+"${dc[@]}" logs --no-color --since "$since" worker | uv run python scripts/dispatch_timings.py
+"${dc[@]}" exec -T postgres sh -c 'psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' < scripts/check_simulation.sql
+```
+
+Each committed first offer produces a `dispatch_first_offer` worker log. `ready_wait_ms` measures READY to the start of the invocation that created the offer, including any earlier retry waits. `reservation_ms` measures that invocation's work through the database offer timestamp. For an order that became READY during the invocation, the measurement starts at READY. The SQL audit measures total time to the offer. The simulator also includes HTTP and rider polling in its acceptance time. Compare these distributions separately.
+
+At a busy pickup, the worker can share a search across up to 16 already queued first attempts at identical pickup coordinates. It starts when at least four such orders are waiting, without adding a timer. Orders, riders and slots are locked in stable order, then the worker checks fresh positions and capacity again. Grouped offers and their distinct expiry jobs commit atomically. Jobs already satisfied by a peer worker become harmless reads. A ranking change or a 250 ms recheck timeout releases locks before another search. This optimization works with both settings of B2. Only B2 creates a shared delivery route.
+
 ## Optional bonuses
 
 All three switches default to `false`. Set any combination in the private `.env` for the API and worker. On an existing installation, apply migration `0007_route_stops` and recreate both services. Let active pairs finish before switching batching off so riders keep access to their itineraries.
@@ -344,8 +360,8 @@ PYTHON
 ```
 
 - `GET /api/riders/{id}/offers` requires the matching rider JWT. It returns 200 with `{"offers":[{"offer_id":"…","order_id":"…"}]}` or `{"offers":[]}`. The database clock filters expired offers even if the worker is down. Missing credentials return 401, the wrong role or rider returns 403, and invalid UUIDs return 422.
-- The worker rechecks fresh presence and the distance ranking before reserving a slot. If a ping changes the result, it releases the row locks, searches again and defers to the queue after three unstable attempts. The worker reserves a numbered slot for 30 seconds. A pending offer grants no order read access. On timeout, the worker tries an untried rider first. By default, if nobody qualifies it waits 250 ms, then 500 ms, then at most one second between scheduled attempts. A new round can reuse riders after exhausting the current round. Restaurant or admin cancellation releases a pending slot immediately. Cancel the demo order with `{"status":"CANCELLED"}` to stop retries.
-- Workers poll for due jobs every 200 ms, use four concurrent jobs by default and retry failures with increasing delays. Every five seconds a periodic task checks [stalled jobs](https://procrastinate.readthedocs.io/en/stable/howto/production/retry_stalled_jobs.html), missing dispatch work and overdue offers. Heartbeats run every three seconds with a 15-second stall threshold. Queueing locks coalesce pending repairs. See [measured results](docs/progress.md#p06--ready-offers-expiry-and-worker-recovery).
+- The worker rechecks fresh presence, distance ranking and free slot counts after locking the selected rider and slots. Only riders already tried in the current round remain excluded. If a closer rider becomes free, a selected rider fills up or a ping changes the result, it releases the row locks, searches again and defers to the queue after three unstable attempts. The worker reserves a numbered slot for 30 seconds. A pending offer grants no order read access. On timeout, the worker tries an untried rider first. By default, if nobody qualifies it waits 250 ms, then 500 ms, then at most one second between scheduled attempts. A new round can reuse riders after exhausting the current round. Restaurant or admin cancellation releases a pending slot immediately. Cancel the demo order with `{"status":"CANCELLED"}` to stop retries.
+- Workers poll for due jobs every 200 ms, use two concurrent jobs by default and retry failures with increasing delays. Every five seconds a periodic task checks [stalled jobs](https://procrastinate.readthedocs.io/en/stable/howto/production/retry_stalled_jobs.html), missing dispatch work and overdue offers. Heartbeats run every three seconds with a 15-second stall threshold. Queueing locks coalesce pending repairs. See [measured results](docs/progress.md#p06--ready-offers-expiry-and-worker-recovery).
 
 ## Accept an offer and deliver
 
@@ -467,18 +483,19 @@ PYTHON
 ```
 
 - `POST /api/support/ask` accepts only an order UUID and a trimmed question of 1–500 characters. Only the owning customer can ask. The response includes `answer`, `mode`, `tools`, `order_id`, `status`, `payment_status`, `rider_id`, `observed_at`, `eta_seconds`, `freshness` and `reason_code`. Unrequested or unavailable fields can be null. A delay assessment with insufficient evidence returns `UNKNOWN`. ETA follows [live tracking](#track-an-order-live).
-- `GET /api/admin/orders/{id}/delay` is admin-only. It returns tracking facts, a reason code and evidence with stage and assignment times, elapsed seconds, the threshold, latest offer attempt, state, deadline and any availability check. It never calls the model.
+- `GET /api/admin/orders/{id}/delay` is admin-only. It returns tracking facts, a reason code and evidence with stage and assignment times, elapsed seconds, the threshold, latest offer attempt, state, deadline, the count of persisted EXPIRED offers (`expired_offers`) and any availability check. It never calls the model.
 - Both return 200 on success, 401 for invalid credentials, 403 for other roles, 404 for a missing or concealed order and 422 for invalid input. Valid local fallback answers also return 200.
 
 ### How delay reasons work
 
-The first applicable rule wins. Thresholds are positive seconds and include equality. These defaults are operational estimates, independent of the 30-second offer window and 60-second rider presence window.
+A replacement offer starts its own 30-second response window. The dispatch clock continues from the original READY event until assignment. Once assigned, the pickup clock starts and earlier dispatch timeouts no longer explain the active stage. The first applicable rule wins. Thresholds are positive seconds and include equality. These defaults are operational estimates, independent of the 30-second offer window and 60-second rider presence window.
 
 | Current evidence | Reason |
 |---|---|
 | PLACED, terminal order or missing timing evidence | `UNKNOWN` |
 | ACCEPTED for at least `PREPARATION_DELAY_SECONDS` (1200) | `RESTAURANT_PREPARATION_DELAY` |
-| Unassigned READY with an expired latest offer, even before worker cleanup | `RIDER_OFFER_TIMEOUT`. A fresh pending replacement has its own response window. |
+| Unassigned READY with a past deadline or an expired attempt | `RIDER_OFFER_TIMEOUT`, including while a new offer is pending. The customer sees earlier expiries and the current pending state separately. An overdue pending row can establish a timeout before worker cleanup. |
+| Unassigned READY with the first offer still live after the dispatch threshold | `UNKNOWN`. Report the total wait and pending state. There is no confirmed timeout yet. |
 | READY without any offers for at least `DISPATCH_DELAY_SECONDS` (60) | `NO_AVAILABLE_RIDERS` only after an empty live eligibility check. Available riders or unavailable evidence leave the cause `UNKNOWN`. |
 | Assigned READY or PICKED_UP with stale presence | `RIDER_OFFLINE`. Redis failure gives `UNKNOWN`. |
 | Fresh rider waiting at least `PICKUP_DELAY_SECONDS` (600) since assignment or `DELIVERY_DELAY_SECONDS` (1800) since pickup | `PICKUP_DELAY` or `DELIVERY_DELAY`, respectively |

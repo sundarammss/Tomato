@@ -287,14 +287,14 @@ async def test_cleanup_cannot_remove_a_reconnected_rider(running_api, monkeypatc
     await redis.geoadd(GEO_KEY, [80, 18, rider["id"]])
     read = asyncio.Event()
     resume = asyncio.Event()
-    original = service.available_riders
+    original = service.free_slot_counts
 
     async def pause(session, ids):
         read.set()
         await resume.wait()
         return await original(session, ids)
 
-    monkeypatch.setattr(service, "available_riders", pause)
+    monkeypatch.setattr(service, "free_slot_counts", pause)
     async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
         lookup = tasks.create_task(search(app, actors))
         await read.wait()

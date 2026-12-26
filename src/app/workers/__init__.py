@@ -23,7 +23,8 @@ class TomatoQueue(procrastinate.App):
                 max_size=8,
             ),
             worker_defaults={
-                "concurrency": 4,
+                # Bound duplicate searches and contention for a busy pickup.
+                "concurrency": 2,
                 "fetch_job_polling_interval": 0.2,
                 "update_heartbeat_interval": 3,
                 "stalled_worker_timeout": 15,

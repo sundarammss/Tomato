@@ -16,7 +16,7 @@ from app.modules.actors.models import Restaurant
 from app.modules.dispatch.models import Offer
 from app.modules.orders.models import Order, OrderStatus, PaymentStatus
 from app.modules.riders.presence import current_location
-from app.modules.riders.service import Candidate, find_candidates, free_slot_counts
+from app.modules.riders.service import Candidate, find_candidates
 
 Point = tuple[float, float]
 OFFER_LIFETIME = timedelta(seconds=30)
@@ -44,7 +44,7 @@ class Plan:
 
 @dataclass(frozen=True)
 class Pair:
-    other: UUID
+    other: Order
     restaurant: Restaurant
     candidate: Candidate
     plan: Plan
@@ -119,7 +119,10 @@ async def find_pair(
     now: datetime,
 ) -> Pair | None:
     # Pair only first attempts. Expired offers must follow ordinary round rules.
-    if now + OFFER_LIFETIME > order.updated_at + PICKUP_TARGET:
+    if (
+        candidate.free_slots < 2
+        or now + OFFER_LIFETIME > order.updated_at + PICKUP_TARGET
+    ):
         return None
     first = trip(order, restaurant)
     query = (
@@ -146,9 +149,6 @@ async def find_pair(
     partners = (await session.execute(query)).all()
     if not partners:
         return None
-    slots = await free_slot_counts(session, [candidate.rider_id])
-    if slots.get(candidate.rider_id, 0) < 2:
-        return None
     point = await current_location(redis, candidate.rider_id)
     if point is None:
         return None
@@ -157,7 +157,9 @@ async def find_pair(
         plan = plan_route(origin, first, trip(other, pickup), now, settings)
         if not plan:
             continue
+        if first.pickup == (pickup.pickup_lat, pickup.pickup_lng):
+            return Pair(other, pickup, candidate, plan)
         nearest = await find_candidates(session, redis, pickup, limit=1)
         if nearest and nearest[0].rider_id == candidate.rider_id:
-            return Pair(other.id, pickup, nearest[0], plan)
+            return Pair(other, pickup, nearest[0], plan)
     return None

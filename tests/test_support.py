@@ -124,22 +124,26 @@ def test_exact_preparation_threshold(seconds, expected):
 
 
 @pytest.mark.parametrize(
-    ("offer", "remaining", "expected"),
+    ("offer", "remaining", "wait", "expired", "expected"),
     [
-        ("EXPIRED", -2, Reason.TIMEOUT),
-        ("PENDING", 0, Reason.TIMEOUT),
-        ("PENDING", 1, Reason.ON_TIME),
-        ("PENDING", None, Reason.UNKNOWN),
+        ("EXPIRED", -2, 32, 1, Reason.TIMEOUT),
+        ("PENDING", 0, 30, 0, Reason.TIMEOUT),
+        ("PENDING", 1, 2, 0, Reason.ON_TIME),
+        ("PENDING", 28, 32, 1, Reason.TIMEOUT),
+        ("PENDING", 28, 60, 0, Reason.UNKNOWN),
+        ("PENDING", 25, 65, 2, Reason.TIMEOUT),
+        ("PENDING", None, 100, 0, Reason.UNKNOWN),
     ],
 )
-def test_latest_offer_precedes_unassigned_wait(offer, remaining, expected):
+def test_offer_history_and_ready_wait(offer, remaining, wait, expired, expected):
     current = facts("READY")
     evidence = Evidence(
-        stage_started_at=NOW - timedelta(seconds=100),
+        stage_started_at=NOW - timedelta(seconds=wait),
         assigned_at=None,
-        elapsed_seconds=100,
+        elapsed_seconds=wait,
         threshold_seconds=60,
-        offer_attempt=2,
+        offer_attempt=expired + 1,
+        expired_offers=expired,
         offer_state=offer,
         offer_expires_at=NOW + timedelta(seconds=remaining)
         if remaining is not None

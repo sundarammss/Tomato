@@ -427,3 +427,47 @@ A subsequent cross-process burst under concurrent workloads exposed a 250 ms Red
 **B1–B3 passed locally.** The unpaced, single-pickup burst still has high offer latency, including time in the worker queue. The paced 300-order run met the two-minute target. Neither run establishes production throughput. The route is guidance, with per-order status rules enforced independently. A Redis outage can temporarily disable throttling. Public deployment and the optional UI remain outside this change.
 
 **Demo** — Run [Optional bonuses](../README.md#optional-bonuses) on a new temporary project. For the concurrency walkthrough, run `uv run pytest -q tests/test_bonus_integration.py`. A race for the last slot forces single dispatch, a failed second expiry enqueue rolls back the whole pair, and a throttled reconnection leaves an existing stream open.
+
+## M4 and M7 · Dispatch correctness, concentrated demand and delay evidence
+
+### Reproduction and fixes
+
+- **FAIL before correction.** The saved external audit reproduced C receiving the offer twice, once per bonus configuration. A had regained capacity before B filled up. The regression now lives in `tests/test_dispatch_integration.py` and also covers A becoming free while B still has a slot.
+- **M4.** Removed the snapshot of unavailable riders. Dispatch reranks on a lost reservation, checks current SQL capacity and fresh Redis distance order under the reservation locks, and retains only round-specific exclusions. A slow check rolls back before another search. Three unstable passes defer through the existing queue. Unique order and slot constraints and the 30-second deadline are unchanged.
+- **M4.** A bounded group of queued first attempts with identical pickup coordinates shares the initial search, selected rider locks, slot reads, final ranking and transactional expiry enqueue. The worker takes order locks in UUID order, then rider locks in UUID order, then numbered slots. A conflict invalidates the plan. No waiting timer was added. B2 independently decides whether two orders can share a persisted itinerary. No schema, broker or package change.
+- **FAIL before correction.** Two real expiry transactions and a live third offer yielded `ON_TIME` at 65 seconds of READY wait. The ops and customer tools now read the count of expired attempts alongside the latest offer in one consistent snapshot. A pending replacement preserves `RIDER_OFFER_TIMEOUT` and its own response window. An overdue first pending offer without a proven cause gives `UNKNOWN`. Assignment changes the stage clock to pickup.
+
+### Burst measurements
+
+Used the [isolated benchmark](../README.md#measure-a-concentrated-burst) with a new area per run, three API processes, 200 orders, 100 moving riders, capacity two, seed 42, common pickup, 12 HTTP connections, two-second poll target and no pacing. Runs were sequential. Each row is one observation. Client timing includes HTTP requests and polling. The SQL timing ends at the worker's offer timestamp.
+
+| Configuration | Database first offer p95 | Client assignment p95 | Delivered | Accepted routes |
+|---|---:|---:|---:|---:|
+| Previous code, one worker × four jobs, bonuses on, prior investigation | 14.42 s | 16.45 s | 200 | 18 |
+| Intermediate grouped code, one worker × four jobs | 5.31 s | 7.38 s | 200 | 87 |
+| Grouped code, one worker × two jobs | 1.26 s | 6.48 s | 200 | 74 |
+| Grouped code, two workers × two jobs each | 2.77 s | 6.76 s | 200 | 80 |
+| Final default, one worker × two jobs, bonuses off | 1.66 s | 4.18 s | 200 | 0 |
+| Final default, one worker × two jobs, bonuses on | 1.35 s | 6.13 s | 200 | 77 |
+
+All five new bursts delivered every order with zero incorrect winners, over-capacity intervals, open holds, invalid routes or offer expiries. The initial two-job run logged one ranking timeout followed by a successful queue retry. The final code handles a timed-out recheck by releasing the transaction and reranking. Final runs logged no tracebacks. Lower concurrency limits redundant planning for a shared pickup. Different hardware or a geographically distributed workload can favor a different setting. Use the worker's `--concurrency` override to compare. Earlier and intermediate runs used different revisions, so the table does not isolate a causal effect for each individual change.
+
+### Final verification
+
+| Result | Check | Evidence |
+|---|---|---|
+| PASS | Original external race test, both flag configurations | 2 passed in 24.22 s on the final code. The closer released rider won both times. The repository adds variants with B still available. |
+| PASS | `scripts/dispatch_timings.py` on the final enabled burst | 200 records. READY to successful worker invocation p50/p95 125/944 ms, reservation work 217/585 ms. Percentiles are computed separately. The SQL audit and client use different start and end points. |
+| PASS | Paced simulation at latitude 20, `--orders 300 --riders 100 --capacity 2 --seed 42 --duration 100 --timeout 120 --concurrency 16 --poll-interval 3 --track` | 300/300 delivered in 109.14 s. 300 streams with movement and completion. Client p95 first offer 2.89 s, assignment 2.95 s, first tracking event 177 ms. Database first-offer p95 223 ms. Worker wait and reservation p95 44 and 195 ms. Zero duplicate winners, capacity violations, outstanding orders, expired offers or replacements. |
+| PASS | Saved wall-clock three-rider scenario against the disposable API | `ON_TIME` at 2 s. At 32 s support returned `RIDER_OFFER_TIMEOUT` with one earlier expiry. At 62 and 65 s it reported two earlier expiries and a pending third offer. The third rider accepted with a bodyless request and delivered the order. |
+| PASS | `scripts/smoke.py` and `scripts/check_bonuses.py` | Payments, access control, nearest rider, movement, ETA, support and delivery passed. The timeout scenario saw a replacement after 30.40 s and rejected late acceptance. The pair changed the second ETA from 378 to 387 seconds. The burst throttled 15 requests and preserved polling. |
+| PASS | `uv lock --check`, `uv run ruff check .`, `uv run ruff format --check .`, `git diff --check` | 96 packages, 111 formatted files, no lint or whitespace errors. Migration to head on a fresh database, queue schema installation and `alembic check` passed. |
+| PASS | Both full regression runs below | 350 passed per configuration, no failures or skips. The runs took 447.36 s and 445.89 s on separate disposable test databases. The tests include simultaneous group planning, rollback, bounded reranking, cancellation, real expiry, the model tool path via a loopback provider and provider fallback. |
+| UNRUN | 24-hour sustained capacity, hosted evaluation and live OpenRouter calls | No production throughput claim. The HTTP rehearsal used local fallback and the integration tests exercised the SDK against a local provider. The temporary benchmark stack was removed. |
+
+```bash
+ENABLE_RATE_LIMITING=true ENABLE_BATCH_DISPATCH=true ENABLE_SURGE_ASSIGNMENT=true uv run pytest -q --tb=short --show-capture=no
+ENABLE_RATE_LIMITING=false ENABLE_BATCH_DISPATCH=false ENABLE_SURGE_ASSIGNMENT=false uv run pytest -q --tb=short --show-capture=no
+```
+
+**Remaining limit.** The common-pickup optimization targets concentrated restaurant demand. It does not combine unrelated pickup locations. End-to-end burst acceptance still includes polling and HTTP contention. Verify sustained load and the production topology separately before making a 50,000-orders-per-day claim.

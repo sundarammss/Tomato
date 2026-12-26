@@ -9,6 +9,7 @@ from sqlalchemy import select
 
 from app.core.config import APISettings
 from app.modules.dispatch.models import Offer
+from app.modules.dispatch.service import expire_offer
 from app.modules.orders.models import OrderEvent
 from app.modules.riders.presence import GEO_KEY, location_key
 from app.modules.support.provider import provider_client
@@ -293,7 +294,7 @@ async def test_delay_evidence_without_provider(running_api, orders_migrated):
     assert await attempts(api[1], order) == []
     await run_dispatch(app, order)
     live = (await ops(client, admin, order)).json()
-    assert live["reason_code"] == "ON_TIME" and live["rider_id"] is None
+    assert live["reason_code"] == "UNKNOWN" and live["rider_id"] is None
     assert live["evidence"]["offer_state"] == "PENDING"
     async with api[1].begin() as session:
         offer = await session.scalar(
@@ -406,3 +407,65 @@ async def test_free_backup_uses_one_sdk_request_and_the_same_tool_checks(
     limited = (await ask(client, owner, order, WHY)).raise_for_status().json()
     assert limited["mode"] == "fallback" and limited["tools"] == ["delay_evidence"]
     assert len(provider.requests) == 3
+
+
+async def test_pending_replacement_preserves_expired_history(
+    running_api, orders_migrated, provider
+):
+    app, client = running_api
+    api = await scenario(running_api, 63)
+    extra = await scenario(running_api, 63.03)
+    riders = [*api[2]["riders"], extra[2]["riders"][0]]
+    for i, rider in enumerate(riders, 1):
+        await ping(client, rider, 63 + i * 0.001)
+    owner = api[2]["customers"][0]
+    order = await accepted(api)
+    await ready(api, order)
+    await run_dispatch(app, order)
+    assert (await ops(client, orders_migrated, order)).json()[
+        "reason_code"
+    ] == "ON_TIME"
+
+    for elapsed in (32, 33):
+        await age_stage(api, order, "READY", elapsed)
+        async with api[1].begin() as session:
+            rows = list(
+                await session.scalars(
+                    select(Offer)
+                    .where(Offer.order_id == UUID(order["id"]))
+                    .order_by(Offer.attempt)
+                )
+            )
+            for row in rows:
+                row.created_at -= timedelta(seconds=elapsed)
+                row.expires_at -= timedelta(seconds=elapsed)
+            await session.flush()
+            await expire_offer(
+                session, app.state.queue, rows[-1].id, rows[-1].expires_at
+            )
+        await run_dispatch(app, order)
+    report = (await ops(client, orders_migrated, order)).raise_for_status().json()
+    evidence = report["evidence"]
+    assert report["reason_code"] == "RIDER_OFFER_TIMEOUT"
+    assert evidence["elapsed_seconds"] >= 65
+    assert evidence["offer_state"] == "PENDING" and evidence["offer_attempt"] == 3
+    assert evidence["expired_offers"] == 2
+    provider.calls = [call("delay_evidence")]
+    answer = (await ask(client, owner, order, WHY)).raise_for_status().json()
+    assert answer["reason_code"] == report["reason_code"]
+    assert answer["mode"] == "model" and answer["tools"] == ["delay_evidence"]
+    assert "2 earlier offers expired" in answer["answer"]
+    assert "pending" in answer["answer"]
+    assert "latest rider offer expired" not in answer["answer"]
+    provider.status = 503
+    fallback = (await ask(client, owner, order, WHY)).raise_for_status().json()
+    assert fallback["mode"] == "fallback"
+    assert fallback["reason_code"] == report["reason_code"]
+    assert "2 earlier offers expired" in fallback["answer"]
+    last = (await attempts(api[1], order))[-1]
+    assert last.rider_id == UUID(riders[-1]["id"])
+    url = f"/api/riders/{last.rider_id}/offers/{last.id}/accept"
+    assert (await client.post(url, headers=headers(riders[-1]))).status_code == 200
+    assert (await ops(client, orders_migrated, order)).json()[
+        "reason_code"
+    ] == "ON_TIME"

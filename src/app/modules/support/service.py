@@ -1,6 +1,7 @@
 import structlog
 from openai import AsyncOpenAI
 
+from app.modules.dispatch.models import OfferState
 from app.modules.orders.models import OrderStatus
 from app.modules.support.provider import choose_tools
 from app.modules.support.schemas import (
@@ -46,7 +47,26 @@ def describe(facts: OrderFacts) -> str:
                 f"Estimated travel time is approximately {facts.eta_seconds} seconds."
             )
     if isinstance(facts, DelayReport):
-        parts.append(EXPLANATIONS[facts.reason_code])
+        evidence = facts.evidence
+        pending = (
+            facts.status == OrderStatus.READY
+            and facts.rider_id is None
+            and evidence.offer_state == OfferState.PENDING
+            and evidence.offer_expires_at is not None
+            and facts.observed_at < evidence.offer_expires_at
+        )
+        if pending and facts.reason_code in (Reason.TIMEOUT, Reason.UNKNOWN):
+            count = evidence.expired_offers
+            if count:
+                noun = "offer" if count == 1 else "offers"
+                parts.append(f"{count} earlier {noun} expired before acceptance.")
+            if evidence.elapsed_seconds is not None:
+                parts.append(
+                    f"Your order has been ready for {evidence.elapsed_seconds} seconds."
+                )
+            parts.append("A rider offer is currently pending.")
+        else:
+            parts.append(EXPLANATIONS[facts.reason_code])
     return " ".join(parts)
 
 

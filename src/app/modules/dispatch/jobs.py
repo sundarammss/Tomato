@@ -5,7 +5,7 @@ import procrastinate
 from procrastinate.exceptions import AlreadyEnqueued
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.infrastructure.enqueue import enqueue
+from app.infrastructure.enqueue import enqueue, transaction_connection
 from app.modules.dispatch.models import Offer
 
 DISPATCH = "tomato.dispatch"
@@ -52,3 +52,21 @@ async def ensure_scheduled(session: AsyncSession, schedule, *args, **kwargs) -> 
             await schedule(session, *args, **kwargs)
     except AlreadyEnqueued:
         pass
+
+
+async def schedule_expiries(
+    session: AsyncSession, queue: procrastinate.App, offers: list[Offer]
+) -> None:
+    # Each attempt has a distinct lock, even when all deadlines coincide.
+    jobs = [
+        queue.tasks[EXPIRE]
+        .configure(
+            queueing_lock=f"expire:{offer.id}",
+            schedule_at=offer.expires_at,
+        )
+        .make_new_job(offer_id=str(offer.id), deadline=offer.expires_at.isoformat())
+        for offer in offers
+    ]
+    await queue.job_manager.batch_defer_jobs_async(
+        jobs=jobs, connection=await transaction_connection(session)
+    )

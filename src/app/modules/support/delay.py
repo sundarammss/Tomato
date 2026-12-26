@@ -76,11 +76,10 @@ def classify(facts: TrackingFacts, evidence: Evidence) -> Reason:
     if evidence.offer_state == OfferState.EXPIRED:
         return Reason.TIMEOUT
     if evidence.offer_state == OfferState.PENDING and evidence.offer_expires_at:
-        return (
-            Reason.TIMEOUT
-            if facts.observed_at >= evidence.offer_expires_at
-            else Reason.ON_TIME
-        )
+        # A new response window never resets the READY clock or erases a timeout.
+        if facts.observed_at >= evidence.offer_expires_at or evidence.expired_offers:
+            return Reason.TIMEOUT
+        return Reason.UNKNOWN if overdue else Reason.ON_TIME
     if evidence.offer_state is not None:
         return Reason.UNKNOWN
     if not overdue:
