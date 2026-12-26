@@ -1,23 +1,34 @@
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.modules.actors.models import Rider, RiderSlot
+from app.modules.actors.models import Actor, Rider, RiderSlot
 from app.modules.dispatch.models import HELD, Offer, OfferState
 
 
-async def pending_offers(session: AsyncSession, rider_id: UUID) -> list[Offer]:
+async def actor_and_pending_offers(
+    session: AsyncSession, subject: UUID
+) -> tuple[Actor | None, list[Offer]]:
+    """One read per poll, including the actor check when the inbox is empty."""
     query = (
-        select(Offer)
-        .where(
-            Offer.rider_id == rider_id,
-            Offer.state == OfferState.PENDING,
-            Offer.expires_at > func.clock_timestamp(),
+        select(Actor, Offer)
+        .outerjoin(
+            Offer,
+            and_(
+                Offer.rider_id == Actor.id,
+                Offer.state == OfferState.PENDING,
+                Offer.expires_at > func.clock_timestamp(),
+            ),
         )
+        .where(Actor.id == subject)
         .order_by(Offer.created_at, Offer.id)
     )
-    return list(await session.scalars(query))
+    rows = (await session.execute(query)).all()
+    return (
+        rows[0][0] if rows else None,
+        [offer for _, offer in rows if offer is not None],
+    )
 
 
 async def lock_reservation(

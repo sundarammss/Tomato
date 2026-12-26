@@ -17,8 +17,12 @@ from app.modules.dispatch.models import HELD, Offer, OfferState
 from app.modules.dispatch.offers import lock_reservation
 from app.modules.orders.models import Order, OrderStatus, PaymentStatus
 from app.modules.orders.service import lock_order
-from app.modules.riders.presence import fresh_members
-from app.modules.riders.service import Candidate, available_riders, find_candidates
+from app.modules.riders.service import (
+    Candidate,
+    available_riders,
+    find_candidates,
+    still_nearest,
+)
 
 OFFER_LIFETIME = timedelta(seconds=30)
 
@@ -77,59 +81,67 @@ async def dispatch(
     order_id: UUID,
     misses: int = 0,
 ) -> None:
-    # Do the broad search without row locks. A transaction below revalidates
-    # the order version, actual slot and the candidate's searched position.
-    async with sessions() as session:
-        order = await session.get(Order, order_id)
-        if not order or not dispatchable(order):
-            return
-        previous = await latest_offer(session, order_id)
-        if previous and previous.state in HELD:
-            return
-        attempt = previous.attempt + 1 if previous else 1
-        round_no = previous.round_no if previous else 1
-        tried = set(
-            await session.scalars(
-                select(Offer.rider_id).where(
-                    Offer.order_id == order_id, Offer.round_no == round_no
+    # On movement release every lock and rank again. Defer via the queue
+    # after repeated changes so a busy pickup cannot monopolize a worker.
+    for _ in range(3):
+        # Do the broad search without row locks. A transaction below revalidates
+        # the order version, actual slot and the candidate's searched position.
+        async with sessions() as session:
+            order = await session.get(Order, order_id)
+            if not order or not dispatchable(order):
+                return
+            previous = await latest_offer(session, order_id)
+            if previous and previous.state in HELD:
+                return
+            attempt = previous.attempt + 1 if previous else 1
+            round_no = previous.round_no if previous else 1
+            tried = set(
+                await session.scalars(
+                    select(Offer.rider_id).where(
+                        Offer.order_id == order_id, Offer.round_no == round_no
+                    )
                 )
             )
-        )
-        restaurant = await session.get_one(Restaurant, order.restaurant_id)
-        candidates = await find_candidates(session, redis, restaurant, exclude=tried)
-        # Give untried riders first refusal, including those arriving during backoff.
-        if not candidates and tried and misses:
-            round_no += 1
-            candidates = await find_candidates(session, redis, restaurant)
-
-    # Release one unsuccessful candidate's row locks before trying another.
-    for candidate in candidates:
-        async with sessions.begin() as session:
-            if not await still_waiting(session, order_id, attempt):
-                return
-            slot = await free_slot(session, candidate)
-            if slot is None:
-                continue
-            async with asyncio.timeout(0.25):
-                if not await fresh_members(
-                    redis, {candidate.rider_id: candidate.geo_score}
-                ):
-                    continue
-            now = await session.scalar(select(func.clock_timestamp()))
-            offer = Offer(
-                id=uuid4(),
-                order_id=order_id,
-                rider_id=candidate.rider_id,
-                slot_number=slot.slot_number,
-                state=OfferState.PENDING,
-                created_at=now,
-                expires_at=now + OFFER_LIFETIME,
-                attempt=attempt,
-                round_no=round_no,
+            restaurant = await session.get_one(Restaurant, order.restaurant_id)
+            candidates = await find_candidates(
+                session, redis, restaurant, exclude=tried
             )
-            session.add(offer)
-            await schedule_expiry(session, queue, offer)
-            return
+            # Give untried riders first refusal, including those arriving during backoff.
+            if not candidates and tried and misses:
+                round_no += 1
+                candidates = await find_candidates(session, redis, restaurant)
+
+        # Release one unsuccessful candidate's row locks before trying another.
+        full = set()
+        for candidate in candidates:
+            async with sessions.begin() as session:
+                if not await still_waiting(session, order_id, attempt):
+                    return
+                slot = await free_slot(session, candidate)
+                if slot is None:
+                    full.add(candidate.rider_id)
+                    continue
+                async with asyncio.timeout(0.25):
+                    if not await still_nearest(redis, restaurant, candidate, full):
+                        break
+                now = await session.scalar(select(func.clock_timestamp()))
+                offer = Offer(
+                    id=uuid4(),
+                    order_id=order_id,
+                    rider_id=candidate.rider_id,
+                    slot_number=slot.slot_number,
+                    state=OfferState.PENDING,
+                    created_at=now,
+                    expires_at=now + OFFER_LIFETIME,
+                    attempt=attempt,
+                    round_no=round_no,
+                )
+                session.add(offer)
+                await schedule_expiry(session, queue, offer)
+                return
+
+        else:
+            break
 
     async with sessions.begin() as session:
         if await still_waiting(session, order_id, attempt):

@@ -49,23 +49,33 @@ def unauthorized() -> HTTPException:
     return HTTPException(status_code=401, headers={"WWW-Authenticate": "Bearer"})
 
 
-async def current_actor(
+async def signed_identity(
     request: Request,
     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
-) -> Actor:
+) -> tuple[UUID, Role]:
     if credentials is None or len(request.headers.getlist("authorization")) != 1:
         raise unauthorized()
     state = request.app.state
     try:
-        subject, role = decode_token(credentials.credentials, state.settings.jwt_secret)
+        return decode_token(credentials.credentials, state.settings.jwt_secret)
     except jwt.InvalidTokenError:
         raise unauthorized() from None
 
-    async with state.sessions() as session:
-        actor = await session.get(Actor, subject)
+
+Identity = Annotated[tuple[UUID, Role], Depends(signed_identity)]
+
+
+def verified_actor(actor: Actor | None, role: Role) -> Actor:
     if actor is None or actor.role != role:
         raise unauthorized()
     return actor
+
+
+async def current_actor(request: Request, identity: Identity) -> Actor:
+    subject, role = identity
+    async with request.app.state.sessions() as session:
+        actor = await session.get(Actor, subject)
+    return verified_actor(actor, role)
 
 
 def require_roles(*allowed: Role):

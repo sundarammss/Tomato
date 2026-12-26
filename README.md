@@ -35,6 +35,48 @@ uv run procrastinate --app=app.infrastructure.queue.app worker
 
 The local URLs in `.env.example` expand the PostgreSQL variables and use `localhost`. Compose supplies `postgres` and `redis` as hostnames inside containers. `DATABASE_URL` uses `postgresql+psycopg://` and `QUEUE_DATABASE_URL` uses `postgresql://`. The rest of both URLs must match. Keep passwords URL-safe. Keep `ENABLE_EVAL_ROUTES=false` outside isolated evaluation environments.
 
+## Local evaluation and simulator
+
+Use the Python environment and private `.env` from [First run](#first-run). The following Bash rehearsal starts its own Compose project with temporary PostgreSQL and Redis storage, no exposed data ports and a dynamically selected loopback API port. It needs Compose with `!override` support. Stopping this project's data containers discards their contents. Keep the unique project name and use only synthetic data.
+
+```bash
+dc=(docker compose -p "tomato-rehearsal-$$" -f compose.yaml -f compose.evaluation.yaml)
+"${dc[@]}" up -d --wait
+"${dc[@]}" run --rm api uv run --locked --no-dev alembic upgrade head
+"${dc[@]}" run --rm api uv run --locked --no-dev procrastinate --app=app.infrastructure.queue.app schema --apply
+"${dc[@]}" --profile app up -d
+url="http://$("${dc[@]}" port api 8000)"
+curl --retry 60 --retry-all-errors --retry-delay 2 -fsS "$url/ready"
+"${dc[@]}" exec -T api uv run --locked --no-dev alembic upgrade head
+"${dc[@]}" exec -T api uv run --locked --no-dev alembic check
+
+# Allow about 35 seconds for the real unanswered offer and replacement.
+PAYMENT_WEBHOOK_SECRET=whsec_aiopen_r2_test uv run python scripts/smoke.py --base-url "$url" --latitude 12
+
+# Burst and two-minute rehearsal use separate pickup areas.
+PAYMENT_WEBHOOK_SECRET=whsec_aiopen_r2_test uv run python scripts/simulator.py \
+  --base-url "$url" --latitude 15 --orders 200 --riders 100 --capacity 2 --seed 42
+PAYMENT_WEBHOOK_SECRET=whsec_aiopen_r2_test uv run python scripts/simulator.py \
+  --base-url "$url" --latitude 16 --orders 300 --riders 100 --capacity 2 --seed 42 \
+  --duration 100 --timeout 120 --concurrency 16 --poll-interval 3 --track
+
+# Optional read-only audit of this disposable database, then cleanup.
+"${dc[@]}" exec -T postgres sh -c 'psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' < scripts/check_simulation.sql
+"${dc[@]}" --profile app down
+```
+
+For an existing installation, apply `uv run alembic upgrade head` before enabling strict replay rejection. A previously received event remains idempotent, but only signatures received in strict mode have a replay record.
+
+The evaluation overlay sets `WEB_CONCURRENCY=3` for Uvicorn. Three API processes share the polling and SSE load inside the API container. The separate Procrastinate worker still owns dispatch. Each API process has its own connection pools, so account for the combined connection limit when sizing PostgreSQL. Normal local Compose keeps its existing Uvicorn defaults.
+
+The overlay enables actor creation and strict signed replay rejection, sets the competition webhook secret and leaves the provider key blank. The smoke test exercises both questions with the existing local fallback. The scripts use the shell's `PAYMENT_WEBHOOK_SECRET` or the public evaluation value. They do not load the developer's `.env`. For an isolated development API with ordinary webhook acknowledgements, pass `--ack-replay` to smoke and supply its private webhook key through the shell environment. Remote targets require explicit `--allow-remote` and HTTPS. Use only an authorized environment. On repeat runs, change the pickup latitude by at least one degree so nearby riders and outstanding orders cannot interfere.
+
+The simulator creates one customer per order, one restaurant per 20 orders at a common pickup point and a seeded moving fleet. It refreshes each rider every five seconds, signs real requests, polls for offers and spends six simulated seconds in transit. It bounds concurrent HTTP requests and uses a separate connection pool for SSE. Order retries keep their original key and payment retries keep their original signed bytes. Actor creation is never retried automatically. `--duration` spreads admissions over the given seconds. `--timeout` covers the whole run including setup and delivery. The script exits nonzero on failures and reports the last stage for each unfinished order.
+
+- Client p50/p95 run from the start of the READY request to the first observed offer and successful acceptance. Polling and HTTP delays count. The tracking metric measures connection to first live snapshot. The smoke test separately checks two position changes, ETA updates and the terminal event.
+- The client sees only offers returned by polls and acceptance responses. It counts explicit expiry errors, replacement offers, duplicate successful acceptances and excess visible pending or active orders. The SQL audit checks winners, pending and accepted holds, overlapping reservation intervals, expiry and worker timings independently. It assumes a unique pickup latitude per run and models expired reservations through their deadline. The race tests exercise the actual constraints with separate connections and workers.
+- Use `uv run pytest -q` for the full regression suite. GitHub Actions also runs the real worker races, wall-clock expiry, offline and recovery cases, a clean install, smoke and a small streamed simulation. Local measurements are in [progress](docs/progress.md).
+
 ## Upgrade from P01, P02 or P03
 
 Preserve your PostgreSQL password and existing queue schema. Add any missing signing keys, apply the outstanding migrations, then recreate the Python services to pick up the new code and settings.
@@ -130,7 +172,7 @@ The service records each legal transition with actor, timestamp and previous and
 
 ## Pay and accept an order
 
-Run the [order example](#create-retry-and-read-an-order) first. This local provider example reads the saved order and uses the independent signing secret from the API environment. Keep this key on trusted systems. Set `PAYMENT_WEBHOOK_SECRET=whsec_aiopen_r2_test` **only on the isolated competition deployment**. A missing or blank key disables the webhook with 503. Existing JWT and order operations remain available.
+Run the [order example](#create-retry-and-read-an-order) first. This local provider example reads the saved order and uses the independent signing secret from the API environment. Keep this key on trusted systems. Set `PAYMENT_WEBHOOK_SECRET=whsec_aiopen_r2_test` **only for isolated competition evaluation**. A missing or blank key disables the webhook with 503. Existing JWT and order operations remain available.
 
 ```bash
 uv run python - "$credentials/actors.json" <<'PYTHON'
@@ -165,7 +207,7 @@ PYTHON
 
 - **Webhook** — `POST /api/payments/webhook` requires exactly one `X-Signature` and no JWT. Sign the ASCII Unix timestamp, a period and the unchanged UTF-8 JSON bytes. Missing, malformed, invalid or stale signatures return 401. `PAYMENT_WEBHOOK_TOLERANCE_SECONDS` defaults to 300 in either direction, inclusive.
 - **Validation** — Use `payment.succeeded`, an event ID of 1–255 visible ASCII characters without spaces, the order UUID and the exact numeric INR total. Unknown orders return 404. Invalid fields, duplicate properties and mismatched amounts return 422. A rejected event leaves its ID free for correction.
-- **Retries** — Success returns 200 with `{"received":true}`. Re-signing the same logical event with a fresh timestamp is safe. Reusing its ID with different payment data returns 409. Another valid ID is recorded without applying payment twice. Payment sets `PAID` and leaves the order status unchanged. Payments arriving after cancellation are flagged for manual review. There is no automatic refund.
+- **Retries** — Success returns 200 with `{"received":true}`. By default an identical retry also returns 200. With `PAYMENT_REJECT_EXACT_REPLAY=true`, the second use of the same authenticated signature returns 409 `PAYMENT_REPLAY`. The example above assumes the default. Re-signing the same logical event with a fresh timestamp is safe in either mode. Reusing its ID with different payment data returns 409. Another valid ID is recorded without applying payment twice. Payment sets `PAID` and leaves the order status unchanged. Payments arriving after cancellation are flagged for manual review. There is no automatic refund.
 - **Status** — `POST /api/orders/{id}/status` requires a bearer token and accepts only the `status` field. The owning restaurant can send `{"status":"ACCEPTED"}` for a paid PLACED order. For `{"status":"CANCELLED"}`, the owning customer may cancel while PLACED and the owning restaurant or admin may cancel through READY. Success and same-actor retries of the current change return 200 with the order.
 - Invalid credentials return 401, unauthorized actors 403, missing orders 404 and invalid fields 422. Unpaid acceptance returns 409 with `PAYMENT_REQUIRED`. Invalid steps return 409 with `INVALID_TRANSITION`.
 
@@ -246,7 +288,7 @@ PYTHON
 ```
 
 - `GET /api/riders/{id}/offers` requires the matching rider JWT. It returns 200 with `{"offers":[{"offer_id":"…","order_id":"…"}]}` or `{"offers":[]}`. The database clock filters expired offers even if the worker is down. Missing credentials return 401, the wrong role or rider returns 403, and invalid UUIDs return 422.
-- The worker reserves a numbered slot for 30 seconds. A pending offer grants no order read access. On timeout, the worker tries an untried rider first. If nobody qualifies it waits 250 ms, then 500 ms, then at most one second between scheduled attempts. A new round can reuse riders after exhausting the current round. Restaurant or admin cancellation releases a pending slot immediately. Cancel the demo order with `{"status":"CANCELLED"}` to stop retries.
+- The worker rechecks fresh presence and the distance ranking before reserving a slot. If a ping changes the result, it releases the row locks, searches again and defers to the queue after three unstable attempts. The worker reserves a numbered slot for 30 seconds. A pending offer grants no order read access. On timeout, the worker tries an untried rider first. If nobody qualifies it waits 250 ms, then 500 ms, then at most one second between scheduled attempts. A new round can reuse riders after exhausting the current round. Restaurant or admin cancellation releases a pending slot immediately. Cancel the demo order with `{"status":"CANCELLED"}` to stop retries.
 - Workers poll for due jobs every 200 ms, use four concurrent jobs by default and retry failures with increasing delays. Every five seconds a periodic task checks [stalled jobs](https://procrastinate.readthedocs.io/en/stable/howto/production/retry_stalled_jobs.html), missing dispatch work and overdue offers. Heartbeats run every three seconds with a 15-second stall threshold. Queueing locks coalesce pending repairs. See [measured results](docs/progress.md#p06--ready-offers-expiry-and-worker-recovery).
 
 ## Accept an offer and deliver
@@ -336,7 +378,7 @@ data: {"order_id":"<order UUID>","status":"READY","rider_id":null,"location":nul
 
 - `observed_at` is the UTC snapshot time. A `fresh` rider location contains numeric `lat` and `lng`. An assigned rider with missing or expired presence is `stale`. Unassigned and terminal orders have `unavailable` location. Both cases hide coordinates. A pending offer reveals no rider.
 - Approximate travel time is the Haversine distance in km multiplied by `ETA_ROAD_FACTOR` (default 1.3, range 1–10), divided by `ETA_SPEED_KMH` (default 25, range 1–200) and rounded up to whole seconds after conversion. Before pickup the route goes via the restaurant. After pickup it goes directly to the destination. The estimate excludes preparation, stops and traffic. Unknown and cancelled ETAs are null. Delivery returns zero.
-- Redis Pub/Sub carries change signals. The server refreshes from PostgreSQL and Redis on notification and every five idle seconds to catch expiry or missed updates. Rapid pings can coalesce. Reconnect for current state. There is no historical replay. DELIVERED and CANCELLED send a final state and close the connection.
+- Redis Pub/Sub carries change signals. A transient Redis presence failure triggers up to two additional tracking reads before a stream closes. Each retry reads fresh data outside any database transaction. The server refreshes from PostgreSQL and Redis on notification and every five idle seconds to catch expiry or missed updates. Rapid pings can coalesce. Reconnect for current state. There is no historical replay. DELIVERED and CANCELLED send a final state and close the connection.
 - [FastAPI SSE](https://fastapi.tiangolo.com/tutorial/server-sent-events/) sends idle comment heartbeats about every 15 seconds and sets `Cache-Control: no-cache` and `X-Accel-Buffering: no`. Keep buffering disabled on any intermediary.
 - Standard JSON errors apply before streaming. Invalid credentials return 401, other roles 403, an unrelated or missing order 404 and an invalid UUID 422. A failed Redis subscription returns 503. If tracking fails midstream, reconnect to recover.
 
@@ -415,7 +457,7 @@ docker compose logs --tail 20 worker
 
 ## Schema changes
 
-Run `uv run alembic upgrade head` for application migrations and `uv run alembic check` to check for pending changes. Revision `0001_actors` creates actors, restaurants, riders and rider slots. Revision `0002_orders` adds orders, history and customer-scoped idempotency keys. Revision `0003_payment_events` adds provider receipts and limits each order to one applied payment. Revision `0004_offers` adds offer history and exclusive order and rider slot reservations. Revision `0005_assignment_event` links the unique assignment event on an order to its winning offer. Alembic limits reflection to registered application tables. Review explicit table removals when writing migrations.
+Run `uv run alembic upgrade head` for application migrations and `uv run alembic check` to check for pending changes. Revision `0001_actors` creates actors, restaurants, riders and rider slots. Revision `0002_orders` adds orders, history and customer-scoped idempotency keys. Revision `0003_payment_events` adds provider receipts and limits each order to one applied payment. Revision `0004_offers` adds offer history and exclusive order and rider slot reservations. Revision `0005_assignment_event` links the unique assignment event on an order to its winning offer. Revision `0006_payment_deliveries` stores a unique digest for each verified delivery in strict replay mode. Alembic limits reflection to registered application tables. Review explicit table removals when writing migrations.
 
 For a **Procrastinate upgrade**, record the installed schema version (3.12.0 on this fresh install) and back up the database. Follow the [upstream migration procedure](https://github.com/procrastinate-org/procrastinate/blob/3.12.0/docs/howto/production/migrations.md). Stop all API and worker processes. With the target release installed locally, list the bundled SQL files.
 

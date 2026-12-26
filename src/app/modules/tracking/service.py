@@ -11,11 +11,25 @@ from app.core.errors import DomainError
 from app.modules.actors.models import Restaurant
 from app.modules.orders.models import Order
 from app.modules.riders.presence import current_location, location_key
+from app.modules.riders.schemas import RiderLocation
 from app.modules.tracking.domain import TERMINAL, Snapshot, snapshot
 from app.modules.tracking.notifications import order_channel, subscribe
 
 # Pub/Sub is lossy. This also detects presence expiry during complete silence.
 REFRESH_SECONDS = 5
+
+
+async def tracking_location(redis: Redis, rider_id: UUID) -> RiderLocation | None:
+    # A busy event loop can exceed the short presence deadline. No database
+    # session or reservation is held here. Retry fresh reads, never stale data.
+    for delay in (0.05, 0.1):
+        try:
+            return await current_location(redis, rider_id)
+        except DomainError as exc:
+            if exc.code != "RIDER_PRESENCE_UNAVAILABLE":
+                raise
+            await asyncio.sleep(delay)
+    return await current_location(redis, rider_id)
 
 
 class TrackingFeed:
@@ -52,7 +66,7 @@ class TrackingFeed:
         self.changed.clear()
         while True:
             point = (
-                await current_location(self.redis, self.bound_rider)
+                await tracking_location(self.redis, self.bound_rider)
                 if self.bound_rider
                 else None
             )

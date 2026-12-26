@@ -327,3 +327,49 @@ An overdue preparation, empty live search, expired response window, overdue pick
 **Demo** — `uv run pytest -q tests/test_support_integration.py -k sdk_tracking_and_delay` follows an order through assignment, movement, pickup, loss of rider presence and delivery using the local provider fixture.
 
 **Next** — P10 covers black-box acceptance and the simulator. It has not started.
+
+## P10 · Black-box acceptance and simulation
+
+**PASS · Local evaluation · 2026-12-26** — [Reproduction commands](../README.md#local-evaluation-and-simulator) use the existing FastAPI and Procrastinate processes with PostgreSQL 17 and Redis 7.4. The evaluation overlay isolates the data and enables actor creation, the public test signing key and strict replay handling. Normal Compose retains private development settings. The rehearsal uses synthetic actors and the existing support fallback.
+
+### What changed
+
+- A ping between GEO search and slot reservation used to skip the closest rider even when they stayed closest. Dispatch now checks the fresh position and the current distance ordering against the eligibility snapshot. On movement it releases locks and retries, then schedules another job after three unstable searches. A unique held slot and one winning offer per order remain database invariants. The new races cover staying first, falling behind, being overtaken, leaving the radius and persistent movement.
+- Offer polls now read the signed subject's actor and unexpired offers in one outer join. The server still checks the stored role and path ownership, even with an empty inbox. The connection pool reuses its existing maximum of 15 connections. Location writes still use Redis GEO and the 60-second presence record.
+- Migration `0006_payment_deliveries` adds a unique digest of the verified signature. Strict mode claims it in the event transaction. Ten identical concurrent requests produced one 200 and nine 409 responses. A fresh signature can retry the same event without applying payment again. Older database rows have no original signature, so strict replay detection starts when enabled. No receipt pruning is implemented.
+- The two clients use only documented HTTP and SSE routes. The separate SQL audit checks accepted offers against order ownership and sweeps reservation intervals to measure peak occupancy. The simulator bounds polling, staggers moving riders, uses a separate SSE pool and cancels its task group on request failures. A CI workflow runs the suite and a disposable smoke and small streamed run.
+
+### Checks and observations
+
+| Result | Command or scenario | Evidence |
+|---|---|---|
+| PASS | Fresh Compose project, Alembic upgrade, queue schema installation, startup, repeat upgrade and `alembic check` | Readiness succeeded and no schema drift was detected. Repeated with another fresh project after the first load failure. |
+| PASS | `uv run python scripts/smoke.py --base-url "$url" --latitude 12` | Both runs passed. The second run observed the replacement rider after 30.44 s from the READY request. Late acceptance returned 409. Confirmed ownership, exact signed replay, unpaid rejection, two SSE moves with changing ETA, terminal state and both local support questions. |
+| FAIL | Initial 300 orders over 110 s, 100 riders, 1 s poll target, 32 connections and tracking | One tracking read timed out. The initial client stopped polling and finished only 164 orders. The API logged a Redis read timeout. Only 1,386 pings completed. This exposed saturation and motivated the query, pool and simulator changes. |
+| FAIL | Same two-minute test after bounding pollers and optimizing SQL | All 300 assigned once. At timeout 281 deliveries were acknowledged and 285 had committed by the SQL check. The remaining 15 slots belonged to unfinished orders in that run. The worker's p95 to first offer was 307 ms. Client p95 to assignment reached 10.47 s. |
+| PASS | 200-order burst, 100 moving riders, capacity 2, seed 42, concurrency 12 and 2 s poll target | 200/200 delivered in 57.14 s, 1,217 pings. Client READY-to-first-offer p50/p95 6.26/13.07 s and assignment 7.30/13.68 s. Database first-offer p50/p95 197/375 ms. Tracking disabled for this run. |
+| PASS | 300 orders, 100 moving riders, capacity 2, seed 42, `--duration 100 --timeout 120 --concurrency 16 --poll-interval 3 --track` | 300/300 delivered in 108.04 s. 2,242 pings, 2,622 polls, 300 completed streams with movement. Client first-offer p50/p95 2.18/7.66 s, assignment 2.65/8.38 s and tracking connection to first event 476/782 ms. Database first-offer p50/p95 138/222 ms. |
+| PASS | `scripts/check_simulation.sql` on the two successful full workloads | Each order had exactly one winning offer and the correct final rider. Peak held slots per rider was two. Zero over-capacity intervals, expired offers, remaining holds, outstanding orders or client errors. |
+| PASS | `uv run python scripts/simulator.py --base-url "$url" --latitude 13 --orders 8 --riders 4 --track` | Final small rehearsal completed 8/8 deliveries and streams in 9.35 s. |
+| PASS | `uv lock --check`, `uv run ruff check .`, `uv run ruff format --check .`, `git diff --check` | Lock resolved 96 packages. All 98 Python files formatted and no lint or whitespace findings. |
+| FAIL | Repeat of the 100-second admission schedule while regression tests were running | After 31.56 s a transient Redis read exceeded 250 ms and closed one stream. The client cancelled the workload and reported 25 deliveries instead of continuing to issue orders. Added up to two bounded retries of the live location read in tracking only. The order and rider binding is still checked after reading Redis. |
+| PASS | `uv run pytest -q --tb=short` | 280 passed before poll optimization. The subsequent full run passed 294 in 428.88 s, including 79 integration cases. This preceded the last simulator error test and two tracking retry cases. |
+| PASS | `uv run pytest -q -m 'not integration' --tb=short` | 216 passed, 79 deselected after adding the simulator bootstrap failure case and before adding the final two tracking cases. |
+| PASS | `uv run pytest -q tests/test_tracking.py tests/test_tracking_integration.py tests/test_simulator.py --tb=short` | All 38 passed in 93.32 s after the tracking fix. This covers transient and sustained Redis errors, real streaming, loss of authorization on cancellation and simulator failure handling. |
+| PASS | Final `uv run pytest -q -m 'not integration' --tb=short` | 218 passed and 79 integration cases deselected. The total of 297 distinct tests is covered across runs. |
+| PASS | Fresh single-process stack smoke after the tracking fix | Both scenarios passed. Replacement after 30.71 s, correct late rejection and no Alembic drift. |
+| FAIL | Same streamed load on the fresh single-process stack | The client cancelled after 63.07 s with 83 deliveries and a tracking interruption. The API logged repeated Redis timeouts, and the client completed only 221 polls. Bounded read retries alone could not sustain the workload. |
+| PASS | Evaluation overlay with `WEB_CONCURRENCY=3`, clean install and smoke | Verified three Uvicorn processes inside the API service and one separate queue worker. The normal development profile is unchanged. No schema drift. Replacement arrived after 30.36 s, and the first rider's late request was rejected. |
+| PASS | Final 300-order streamed run using the README command | 300/300 delivered in 108.46 s, 2,256 pings, 3,588 polls and 300/300 streams with movement and a terminal event. Zero errors, outstanding orders, timeouts or replacements. First observed offer p50/p95 1,985/2,864 ms, acceptance 2,058/2,921 ms, first live snapshot 66/119 ms. SQL confirmed 300 first offers, 67/107 ms p50/p95 to create the offer and 2,890 ms p95 to accept. Each order had one correct winner, peak occupancy was two, zero intervals exceeded capacity and zero holds remained. |
+| PASS | Final default 200-order burst with 100 riders and capacity two on the same evaluation profile | 200/200 delivered in 33.85 s, 767 pings and 1,311 polls. Zero errors, timeouts, replacements, duplicate winners or over-capacity intervals. No holds remained. First observed offer p50/p95 7.35/9.29 s, acceptance 7.53/9.53 s. SQL first-offer p50/p95 5.83/7.21 s. |
+| UNRUN | Hosted GitHub Actions, public deployment and external AI provider | Only local services and the existing fallback were used. No publication, external model call, deployment or bonus work. |
+
+### Walkthrough and limits
+
+An offer reserves one numbered slot, and the order and slot constraints prevent competing workers from creating duplicate holds. A successful acceptance consumes the same reservation. The database clock is checked after acquiring the locks, so even an unprocessed expiry job cannot make a late acceptance valid. A second signature for a payment can create a delivery receipt without creating another payment effect.
+
+The three-process API profile shares HTTP and tracking work while keeping dispatch in the queue worker. All three API processes use PostgreSQL and Redis to see the same state. The 300-order test admitted orders for 100 seconds and included six simulated seconds in transit. The unpaced burst had higher tail latency, including time waiting for the worker. Production capacity remains unverified. All temporary projects were removed.
+
+**Demo** — Follow [Local evaluation and simulator](../README.md#local-evaluation-and-simulator). The SQL output separates worker latency from acceptance and polling delays.
+
+**Next** — External AI integration, bonuses, repository visibility and deployment remain deferred by request.

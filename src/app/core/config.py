@@ -59,6 +59,7 @@ class APISettings(Settings):
     jwt_secret: SecretStr
     payment_webhook_secret: SecretStr | None = None
     payment_webhook_tolerance_seconds: int = Field(default=300, ge=0)
+    payment_reject_exact_replay: bool = False
 
     @field_validator("openrouter_base_url")
     @classmethod

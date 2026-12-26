@@ -221,26 +221,37 @@ async def test_competing_dispatches_recheck_slot_and_fall_back(
     assert await offers(client, far) == []
 
 
-async def test_movement_between_search_and_lock(running_api, monkeypatch):
+@pytest.mark.parametrize(
+    ("lat", "mover", "destination", "winner"),
+    [
+        (24, 0, 25, 1),  # exits radius
+        (24.2, 0, 24.2011, 0),  # moves but stays first
+        (24.4, 1, 24.4005, 1),  # overtakes the first rider
+        (24.6, 0, 24.62, 1),  # drops behind
+    ],
+)
+async def test_movement_between_search_and_lock(
+    running_api, monkeypatch, lat, mover, destination, winner
+):
     app, client = running_api
-    api = await scenario(running_api, 24)
+    api = await scenario(running_api, lat)
     _, sessions, actors, _ = api
     near, far = actors["riders"]
-    await ping(client, near, 24.001)
-    await ping(client, far, 24.01)
+    await ping(client, near, lat + 0.001)
+    await ping(client, far, lat + 0.01)
     order = await accepted(api)
     await ready(api, order)
     original = service.find_candidates
 
     async def move(*args, **kwargs):
         result = await original(*args, **kwargs)
-        await ping(client, near, 25)
+        await ping(client, actors["riders"][mover], destination)
         return result
 
     monkeypatch.setattr(service, "find_candidates", move)
     await run_dispatch(app, order)
     (row,) = await attempts(sessions, order)
-    assert row.rider_id == UUID(far["id"])
+    assert row.rider_id == UUID(actors["riders"][winner]["id"])
     assert (
         await status(client, order, actors["restaurants"][0], "CANCELLED")
     ).status_code == 200
@@ -448,6 +459,69 @@ async def test_expiry_enqueue_failure_rolls_back_slot(running_api, monkeypatch):
     assert await queued(sessions, f"expire:{scheduled[0]}") == []
     await run_dispatch(app, order)
     assert len(await offers(client, rider)) == 1
+    assert (
+        await status(client, order, actors["restaurants"][0], "CANCELLED")
+    ).status_code == 200
+
+
+async def test_offer_poll_verifies_signed_identity_against_database(running_api):
+    from uuid import uuid4
+
+    from app.modules.actors.auth import issue_token
+    from app.modules.actors.models import Actor, Role
+
+    app, client = running_api
+    _, _, actors, _ = await scenario(running_api, 31)
+    rider, other = actors["riders"]
+    customer = actors["customers"][0]
+    for subject in (uuid4(), UUID(customer["id"])):
+        token = issue_token(
+            Actor(id=subject, role=Role.RIDER), app.state.settings.jwt_secret
+        )
+        result = await client.get(
+            f"/api/riders/{subject}/offers", headers=headers({"token": token})
+        )
+        assert result.status_code == 401
+    for actor in (other, customer):
+        result = await client.get(
+            f"/api/riders/{rider['id']}/offers", headers=headers(actor)
+        )
+        assert result.status_code == 403
+    assert await offers(client, rider) == []
+
+
+async def test_continuous_movement_requeues_without_skipping_nearest(
+    running_api, monkeypatch
+):
+    app, client = running_api
+    api = await scenario(running_api, 32)
+    _, sessions, actors, _ = api
+    near, far = actors["riders"]
+    await ping(client, near, 32.001)
+    await ping(client, far, 32.01)
+    order = await accepted(api)
+    await ready(api, order)
+    key = "dispatch:" + order["id"]
+    (queued_id,) = await queued(sessions, key)
+    assert await app.state.queue.job_manager.cancel_job_by_id_async(queued_id)
+    original = service.find_candidates
+    moves = 0
+
+    async def move(*args, **kwargs):
+        nonlocal moves
+        candidates = await original(*args, **kwargs)
+        moves += 1
+        await ping(client, near, 32.001 + moves / 10000)
+        return candidates
+
+    with monkeypatch.context() as patch:
+        patch.setattr(service, "find_candidates", move)
+        await run_dispatch(app, order)
+    assert moves == 3 and not await attempts(sessions, order)
+    assert len(await queued(sessions, key)) == 1
+    await run_dispatch(app, order)
+    (row,) = await attempts(sessions, order)
+    assert row.rider_id == UUID(near["id"])
     assert (
         await status(client, order, actors["restaurants"][0], "CANCELLED")
     ).status_code == 200

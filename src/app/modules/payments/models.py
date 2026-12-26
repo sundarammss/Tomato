@@ -38,3 +38,12 @@ class PaymentEvent(Base):
     applied: Mapped[bool]
     requires_review: Mapped[bool]
     received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class PaymentDelivery(Base):
+    """Distinct authenticated deliveries of an event in strict replay mode."""
+
+    __tablename__ = "payment_deliveries"
+
+    digest: Mapped[str] = mapped_column(String(64), primary_key=True)
+    event_id: Mapped[str] = mapped_column(ForeignKey("payment_events.event_id"))

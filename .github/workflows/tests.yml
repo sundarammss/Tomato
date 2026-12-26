@@ -1,0 +1,37 @@
+name: Tomato checks
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+      - run: uv sync --locked
+      - run: uv run ruff check . && uv run ruff format --check .
+      # Testcontainers starts PostgreSQL and Redis. The race tests start CLI workers.
+      - run: uv run pytest -q --tb=short --show-capture=no
+      - name: Smoke test a fresh evaluation stack
+        shell: bash
+        run: |
+          umask 077
+          printf 'POSTGRES_PASSWORD=%s\nJWT_SECRET=%s\n' "$(openssl rand -hex 24)" "$(openssl rand -hex 32)" > .env
+          dc=(docker compose -p tomato-ci -f compose.yaml -f compose.evaluation.yaml)
+          trap '"${dc[@]}" --profile app down' EXIT
+          "${dc[@]}" up -d --wait
+          "${dc[@]}" run --rm api uv run --locked --no-dev alembic upgrade head
+          "${dc[@]}" run --rm api uv run --locked --no-dev procrastinate --app=app.infrastructure.queue.app schema --apply
+          "${dc[@]}" --profile app up -d
+          url="http://$("${dc[@]}" port api 8000)"
+          curl --retry 60 --retry-all-errors --retry-delay 2 -fsS "$url/ready"
+          "${dc[@]}" exec -T api uv run --locked --no-dev alembic upgrade head
+          "${dc[@]}" exec -T api uv run --locked --no-dev alembic check
+          uv run python scripts/smoke.py --base-url "$url"
+          uv run python scripts/simulator.py --base-url "$url" --latitude 14 --orders 8 --riders 4 --track

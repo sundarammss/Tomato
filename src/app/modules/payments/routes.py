@@ -7,7 +7,7 @@ from fastapi.routing import APIRoute
 from app.core.http import ErrorResponse
 from app.core.money import DecimalRequest
 from app.modules.payments.schemas import PaymentNotification
-from app.modules.payments.service import record_payment
+from app.modules.payments.service import claim_delivery, record_payment
 from app.modules.payments.signature import verify_signature
 
 
@@ -52,7 +52,9 @@ async def webhook(
         ),
     ],
 ) -> dict[str, bool]:
-    """Record a signed payment success. Replays acknowledge the original event."""
+    """Record a signed payment success. Strict mode rejects repeated signatures."""
     async with request.app.state.sessions.begin() as session:
         await record_payment(session, payload)
+        if request.app.state.settings.payment_reject_exact_replay:
+            await claim_delivery(session, payload.id, signature)
     return {"received": True}

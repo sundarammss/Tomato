@@ -9,7 +9,7 @@ from app.core.errors import DomainError
 from app.core.money import to_paise
 from app.modules.orders.models import OrderStatus, PaymentStatus
 from app.modules.orders.service import lock_order
-from app.modules.payments.models import PaymentEvent
+from app.modules.payments.models import PaymentDelivery, PaymentEvent
 from app.modules.payments.schemas import PaymentNotification
 
 
@@ -55,3 +55,16 @@ async def record_payment(session: AsyncSession, event: PaymentNotification) -> N
     if applied:
         order.payment_status = PaymentStatus.PAID
         order.updated_at = now
+
+
+async def claim_delivery(session: AsyncSession, event_id: str, signature: str) -> None:
+    # Store neither the usable signature nor the raw body. Hex case is immaterial.
+    digest = hashlib.sha256(signature.lower().encode("ascii")).hexdigest()
+    claimed = await session.scalar(
+        insert(PaymentDelivery)
+        .values(digest=digest, event_id=event_id)
+        .on_conflict_do_nothing()
+        .returning(PaymentDelivery.digest)
+    )
+    if claimed is None:
+        raise DomainError(409, "PAYMENT_REPLAY", "Signed delivery already received.")

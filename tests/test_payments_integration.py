@@ -296,3 +296,29 @@ async def test_database_prevents_second_applied_payment(api):
             duplicate.applied = True
             await session.flush()
     assert exc.value.orig.diag.constraint_name == "uq_payment_applied"
+
+
+async def test_strict_replay_is_atomic_but_resigning_is_allowed(api, running_api):
+    app, client = running_api
+    app.state.settings.payment_reject_exact_replay = True
+    order = await place(api)
+    raw = json.dumps(payment(order)).encode()
+    original = signed(raw, -10)
+    results = await asyncio.gather(
+        *(client.post(HOOK, content=raw, headers=original) for _ in range(10))
+    )
+    assert sorted(r.status_code for r in results) == [200] + [409] * 9
+    assert all(
+        r.json()["error"]["code"] == "PAYMENT_REPLAY"
+        for r in results
+        if r.status_code == 409
+    )
+    assert (
+        await client.post(HOOK, content=raw, headers=signed(raw))
+    ).status_code == 200
+    prefix, digest = original["X-Signature"].split("v1=")
+    original["X-Signature"] = prefix + "v1=" + digest.upper()
+    assert (await client.post(HOOK, content=raw, headers=original)).status_code == 409
+    stored, receipts, _ = await snapshot(app.state.sessions, order)
+    assert stored.payment_status == "PAID"
+    assert len(receipts) == 1 and receipts[0].applied

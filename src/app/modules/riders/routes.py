@@ -1,14 +1,19 @@
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 
 from app.core.errors import DomainError
 from app.core.http import ErrorResponse
-from app.modules.actors.auth import require_roles, require_self
+from app.modules.actors.auth import (
+    Identity,
+    require_roles,
+    require_self,
+    verified_actor,
+)
 from app.modules.actors.models import Actor, Role
 from app.modules.dispatch.acceptance import accept_offer
-from app.modules.dispatch.offers import pending_offers
+from app.modules.dispatch.offers import actor_and_pending_offers
 from app.modules.orders.schemas import OrderResponse
 from app.modules.riders.presence import update_location
 from app.modules.riders.schemas import (
@@ -45,17 +50,19 @@ async def ping(
 async def offers(
     request: Request,
     id: UUID,
-    actor: Annotated[Actor, Depends(require_roles(Role.RIDER))],
+    identity: Identity,
 ) -> OffersResponse:
     """List only this rider's unexpired pending offers."""
-    require_self(actor, id)
+    subject, role = identity
     async with request.app.state.sessions() as session:
-        rows = await pending_offers(session, actor.id)
-        return OffersResponse(
-            offers=[
-                OfferSummary(offer_id=row.id, order_id=row.order_id) for row in rows
-            ]
-        )
+        actor, rows = await actor_and_pending_offers(session, subject)
+    actor = verified_actor(actor, role)
+    if actor.role != Role.RIDER:
+        raise HTTPException(status_code=403)
+    require_self(actor, id)
+    return OffersResponse(
+        offers=[OfferSummary(offer_id=row.id, order_id=row.order_id) for row in rows]
+    )
 
 
 @router.post(

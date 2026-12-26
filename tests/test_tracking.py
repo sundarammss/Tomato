@@ -87,3 +87,25 @@ def test_stream_changes_and_duplicate_suppression():
     assert assigned.event_since(moved) == "location"
     cancelled = start.model_copy(update={"status": OrderStatus.CANCELLED})
     assert cancelled.event_since(moved) == "status"
+
+
+@pytest.mark.parametrize("recover", [True, False])
+async def test_tracking_retries_transient_presence_failure_only(monkeypatch, recover):
+    from unittest.mock import AsyncMock
+    from uuid import uuid4
+
+    from app.core.errors import DomainError
+    from app.modules.riders.schemas import RiderLocation
+    from app.modules.tracking import service
+
+    timeout = DomainError(503, "RIDER_PRESENCE_UNAVAILABLE", "Timed out")
+    latest = RiderLocation(lat=12.5, lng=80)
+    lookup = AsyncMock(side_effect=[timeout, timeout, latest if recover else timeout])
+    monkeypatch.setattr(service, "current_location", lookup)
+    rider = uuid4()
+    if recover:
+        assert await service.tracking_location(None, rider) == latest
+    else:
+        with pytest.raises(DomainError, match="Timed out"):
+            await service.tracking_location(None, rider)
+    assert lookup.await_count == 3

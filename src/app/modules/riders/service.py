@@ -23,6 +23,8 @@ class Candidate:
     rider_id: UUID
     distance_km: float
     geo_score: int
+    search_count: int
+    unavailable: frozenset[UUID]
 
 
 async def available_riders(session: AsyncSession, ids: Collection[UUID]) -> set[UUID]:
@@ -80,52 +82,85 @@ async def find_candidates(
 
     count = max(PAGE_SIZE, limit)
     while True:
-        async with redis_operation():
-            hits = await redis.geosearch(
-                GEO_KEY,
-                longitude=restaurant.pickup_lng,
-                latitude=restaurant.pickup_lat,
-                radius=radius_km,
-                unit="km",
-                sort="ASC",
-                count=count,
-                withdist=True,
-                withhash=True,
-            )
+        hits = await nearby(redis, restaurant, radius_km, count)
+        unavailable = set(exclude)
         candidates = []
         # Bound each SQL query and Redis script even when the radius is crowded.
         for batch in batched(hits, 256):
             scores = {}
             distances = {}
             for member, distance, score in batch:
-                try:
-                    name = (
-                        member.decode("ascii") if isinstance(member, bytes) else member
-                    )
-                    rider_id = UUID(name)
-                except ValueError:
-                    continue
-                if name != str(rider_id):
+                rider_id = member_id(member)
+                if rider_id is None:
                     continue
                 scores[rider_id] = score
                 distances[rider_id] = distance
             if not scores:
                 continue
             available = await available_riders(session, scores.keys())
+            unavailable.update(scores.keys() - available)
             fresh = await fresh_members(redis, scores, prune=prune)
             candidates.extend(
-                Candidate(rider_id, distances[rider_id], scores[rider_id])
+                (distances[rider_id], rider_id, scores[rider_id])
                 for rider_id in available & fresh
                 if rider_id not in exclude
             )
 
-        candidates.sort(
-            key=lambda candidate: (candidate.distance_km, candidate.rider_id)
-        )
+        candidates.sort()
         # GEOSEARCH COUNT has no offset. Grow the prefix until we also have
         # every tie at the limit, or we have exhausted the radius.
         if len(hits) < count or (
-            len(candidates) >= limit and candidates[limit - 1].distance_km < hits[-1][1]
+            len(candidates) >= limit and candidates[limit - 1][0] < hits[-1][1]
         ):
-            return candidates[:limit]
+            blocked = frozenset(unavailable)
+            return [
+                Candidate(rider, dist, score, count, blocked)
+                for dist, rider, score in candidates[:limit]
+            ]
         count *= 2
+
+
+def member_id(member: str | bytes) -> UUID | None:
+    try:
+        name = member.decode("ascii") if isinstance(member, bytes) else member
+        rider_id = UUID(name)
+        return rider_id if name == str(rider_id) else None
+    except ValueError:
+        return None
+
+
+async def nearby(redis: Redis, restaurant: Restaurant, radius_km: float, count: int):
+    async with redis_operation():
+        return await redis.geosearch(
+            GEO_KEY,
+            longitude=restaurant.pickup_lng,
+            latitude=restaurant.pickup_lat,
+            radius=radius_km,
+            unit="km",
+            sort="ASC",
+            count=count,
+            withdist=True,
+            withhash=True,
+        )
+
+
+async def still_nearest(
+    redis: Redis, restaurant: Restaurant, candidate: Candidate, full: set[UUID]
+) -> bool:
+    """Recheck the GEO prefix against the SQL eligibility snapshot before reserving."""
+    if not await fresh_members(redis, {candidate.rider_id: candidate.geo_score}):
+        return False
+    hits = await nearby(redis, restaurant, DEFAULT_RADIUS_KM, candidate.search_count)
+    # A different rider may have overtaken us or entered the radius. Unknown
+    # entrants require a new SQL eligibility read outside the row locks.
+    best = min(
+        (
+            (distance, rider, score)
+            for name, distance, score in hits
+            if (rider := member_id(name)) is not None
+            and rider not in candidate.unavailable
+            and rider not in full
+        ),
+        default=None,
+    )
+    return best == (candidate.distance_km, candidate.rider_id, candidate.geo_score)
