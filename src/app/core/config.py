@@ -50,6 +50,9 @@ class APISettings(Settings):
     openrouter_model: str = Field(
         default="openai/gpt-4o-mini", min_length=1, max_length=200, pattern=r"^\S+$"
     )
+    openrouter_free_fallback_model: str | None = Field(
+        default=None, max_length=200, pattern=r"^[a-zA-Z0-9._-]+/[a-zA-Z0-9._-]+:free$"
+    )
     support_timeout_seconds: float = Field(default=5, gt=0, le=60, allow_inf_nan=False)
     support_max_tool_calls: int = Field(default=3, ge=1, le=3)
     preparation_delay_seconds: int = Field(default=1200, gt=0)
@@ -75,6 +78,16 @@ class APISettings(Settings):
         }:
             raise ValueError("Remote provider requires HTTPS")
         return url
+
+    @model_validator(mode="after")
+    def check_free_route(self) -> Self:
+        backup = self.openrouter_free_fallback_model
+        if backup and (
+            not self.openrouter_model.endswith(":free")
+            or backup == self.openrouter_model
+        ):
+            raise ValueError("A free backup requires a different :free primary model")
+        return self
 
     @model_validator(mode="after")
     def independent_signing_key(self) -> Self:

@@ -98,10 +98,14 @@ async def choose_tools(
     if client is None or not terms:
         return "fallback", [required]
 
+    # OpenRouter can route a rate-limited request to a second free model.
+    # Keep both attempts inside one HTTP request and one overall timeout.
+    backup = settings.openrouter_free_fallback_model
     try:
         async with asyncio.timeout(settings.support_timeout_seconds):
             completion = await client.chat.completions.create(
                 model=settings.openrouter_model,
+                extra_body={"models": [backup]} if backup else None,
                 messages=[
                     {
                         "role": "system",
@@ -142,11 +146,19 @@ async def choose_tools(
         calls = choice.message.tool_calls or []
         if len(calls) > settings.support_max_tool_calls:
             raise ValueError("Tool limit exceeded")
-        return "model", validate_calls(
+        selected = validate_calls(
             [call.model_dump() for call in calls],
             settings.support_max_tool_calls,
             required,
         )
+        # Do not echo arbitrary provider response fields into logs.
+        route = "other"
+        if completion.model == settings.openrouter_model:
+            route = "primary"
+        elif backup and completion.model == backup:
+            route = "backup"
+        log.info("support_tool_selection", route=route)
+        return "model", selected
     except (
         OpenAIError,
         TimeoutError,

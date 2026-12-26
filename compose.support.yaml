@@ -1,0 +1,8 @@
+# Add after compose.evaluation.yaml to exercise live model calls on synthetic orders.
+services:
+  api:
+    environment:
+      OPENROUTER_API_KEY: "${OPENROUTER_API_KEY:?Set the key privately in .env}"
+      OPENROUTER_MODEL: "${OPENROUTER_MODEL:?Select a free primary in .env}"
+      OPENROUTER_FREE_FALLBACK_MODEL: "${OPENROUTER_FREE_FALLBACK_MODEL:-liquid/lfm-3-1.7b:free}"
+      SUPPORT_TIMEOUT_SECONDS: "10"

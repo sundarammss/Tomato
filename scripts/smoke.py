@@ -70,7 +70,53 @@ async def event(events, oid, kind, status):
     return data
 
 
-async def check_tracking(http, customer, restaurant, riders, points, oid):
+async def check_support(http, customer, assigned, require_model):
+    modes = []
+    for question, tools in (
+        ("Where is my order?", {"tracking_eta", "delay_evidence"}),
+        ("Why is it late?", {"delay_evidence"}),
+    ):
+        answer = await api.request(
+            http,
+            "/api/support/ask",
+            customer,
+            json={"order_id": assigned["order_id"], "question": question},
+        )
+        api.check(
+            all(
+                answer[key] == assigned[key]
+                for key in (
+                    "order_id",
+                    "status",
+                    "rider_id",
+                    "eta_seconds",
+                    "freshness",
+                )
+            )
+            and answer["payment_status"] == "PAID"
+            and answer["mode"] in ("model", "fallback")
+            and tools.intersection(answer["tools"])
+            and "READY" in answer["answer"]
+            and str(assigned["eta_seconds"]) in answer["answer"],
+            "Support facts disagree with the paid order or live tracking",
+        )
+        if "delay_evidence" in answer["tools"]:
+            api.check(
+                answer["reason_code"] in ("ON_TIME", "PICKUP_DELAY"),
+                "Invalid delay reason for a freshly assigned online rider",
+            )
+        modes.append(answer["mode"])
+        print(question, answer["mode"], answer["tools"], answer["answer"])
+    if require_model:
+        api.check(
+            modes == ["model", "model"],
+            "Live tool selection required for both questions",
+        )
+
+
+async def check_tracking(
+    http, customer, restaurant, riders, points, oid, require_model
+):
     near, far = riders
     path = f"/api/orders/{oid}"
     await api.request(http, path + "/track", near, method="GET", expected=(403,))
@@ -103,21 +149,7 @@ async def check_tracking(http, customer, restaurant, riders, points, oid):
                 "Incorrect movement or ETA",
             )
             assigned = moved
-        for question in ("Where is my order?", "Why is it late?"):
-            answer = await api.request(
-                http,
-                "/api/support/ask",
-                customer,
-                json={"order_id": oid, "question": question},
-            )
-            api.check(
-                answer["order_id"] == oid
-                and answer["status"] == "READY"
-                and answer["rider_id"] == near["id"]
-                and answer["answer"]
-                and answer["tools"],
-                "Ungrounded support response",
-            )
+        await check_support(http, customer, assigned, require_model)
         for target in ("PICKED_UP", "DELIVERED"):
             await api.transition(http, near, oid, target)
             state = await event(events, oid, "status", target)
@@ -185,7 +217,13 @@ async def main(args):
                     await check_expiry(http, restaurant, riders, oid)
                 else:
                     await check_tracking(
-                        http, customer, restaurant, riders, points, oid
+                        http,
+                        customer,
+                        restaurant,
+                        riders,
+                        points,
+                        oid,
+                        args.require_model,
                     )
                     print(
                         "PASS payment, nearest offer, authorization, SSE movement, ETA, support and delivery"
@@ -195,6 +233,11 @@ async def main(args):
 
 if __name__ == "__main__":
     cli = api.parser(__doc__)
+    cli.add_argument(
+        "--require-model",
+        action="store_true",
+        help="Fail if either support question uses local fallback",
+    )
     cli.add_argument(
         "--ack-replay",
         action="store_true",

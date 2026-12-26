@@ -69,7 +69,7 @@ For an existing installation, apply `uv run alembic upgrade head` before enablin
 
 The evaluation overlay sets `WEB_CONCURRENCY=3` for Uvicorn. Three API processes share the polling and SSE load inside the API container. The separate Procrastinate worker still owns dispatch. Each API process has its own connection pools, so account for the combined connection limit when sizing PostgreSQL. Normal local Compose keeps its existing Uvicorn defaults.
 
-The overlay enables actor creation and strict signed replay rejection, sets the competition webhook secret and leaves the provider key blank. The smoke test exercises both questions with the existing local fallback. The scripts use the shell's `PAYMENT_WEBHOOK_SECRET` or the public evaluation value. They do not load the developer's `.env`. For an isolated development API with ordinary webhook acknowledgements, pass `--ack-replay` to smoke and supply its private webhook key through the shell environment. Remote targets require explicit `--allow-remote` and HTTPS. Use only an authorized environment. On repeat runs, change the pickup latitude by at least one degree so nearby riders and outstanding orders cannot interfere.
+The overlay enables actor creation and strict signed replay rejection, sets the competition webhook secret and leaves the provider key blank. See [Live AI rehearsal](#live-ai-rehearsal) for an explicit provider check. The smoke test exercises both questions with the existing local fallback. The scripts use the shell's `PAYMENT_WEBHOOK_SECRET` or the public evaluation value. They do not load the developer's `.env`. For an isolated development API with ordinary webhook acknowledgements, pass `--ack-replay` to smoke and supply its private webhook key through the shell environment. Remote targets require explicit `--allow-remote` and HTTPS. Use only an authorized environment. On repeat runs, change the pickup latitude by at least one degree so nearby riders and outstanding orders cannot interfere.
 
 The simulator creates one customer per order, one restaurant per 20 orders at a common pickup point and a seeded moving fleet. It refreshes each rider every five seconds, signs real requests, polls for offers and spends six simulated seconds in transit. It bounds concurrent HTTP requests and uses a separate connection pool for SSE. Order retries keep their original key and payment retries keep their original signed bytes. Actor creation is never retried automatically. `--duration` spreads admissions over the given seconds. `--timeout` covers the whole run including setup and delivery. The script exits nonzero on failures and reports the last stage for each unfinished order.
 
@@ -427,6 +427,35 @@ The first applicable rule wins. Thresholds are positive seconds and include equa
 | Assigned READY or PICKED_UP with stale presence | `RIDER_OFFLINE`. Redis failure gives `UNKNOWN`. |
 | Fresh rider waiting at least `PICKUP_DELAY_SECONDS` (600) since assignment or `DELIVERY_DELAY_SECONDS` (1800) since pickup | `PICKUP_DELAY` or `DELIVERY_DELAY`, respectively |
 | Normal preparation, dispatch, offer response or travel within its window | `ON_TIME` |
+
+### Live AI rehearsal
+
+The ordinary evaluation overlay clears the API key so CI and load tests stay offline. For the live check, set `OPENROUTER_API_KEY` privately in the ignored `.env`, set `OPENROUTER_BASE_URL=https://openrouter.ai/api/v1` and choose a free tool-calling primary such as `OPENROUTER_MODEL=google/gemma-4-26b-a4b-it:free`. Keep the private JWT and database configuration from [First run](#first-run). Do not share the output of a rendered Compose configuration or service environment.
+
+Use Bash from the repository root. This creates synthetic actors on a separate, temporary stack. The last overlay enables live calls only for the API. Leave the worker and schema setup on the ordinary evaluation configuration.
+
+```bash
+(
+  set -e
+  dc=(docker compose -p "tomato-ai-$$" -f compose.yaml -f compose.evaluation.yaml)
+  live=("${dc[@]}" -f compose.support.yaml)
+  trap '"${dc[@]}" --profile app down' EXIT
+  "${dc[@]}" up -d --wait
+  "${dc[@]}" run --rm api uv run --locked --no-dev alembic upgrade head
+  "${dc[@]}" run --rm api uv run --locked --no-dev procrastinate --app=app.infrastructure.queue.app schema --apply
+  "${dc[@]}" --profile app up -d worker
+  "${live[@]}" --profile app up -d --no-deps api
+  url="http://$("${live[@]}" port api 8000)"
+  curl --retry 60 --retry-all-errors --retry-delay 2 -fsS "$url/ready"
+  PAYMENT_WEBHOOK_SECRET=whsec_aiopen_r2_test uv run python scripts/smoke.py --base-url "$url" --latitude 12 --require-model
+)
+```
+
+The live overlay gives each question a 10-second budget. It enables `OPENROUTER_FREE_FALLBACK_MODEL=liquid/lfm-3-1.7b:free` as a backup if the primary is rate-limited or unavailable. To use the same route in ordinary development, set this variable alongside a different `:free` primary in the API environment and recreate the API. With the backup unset, normal development uses a single model. A configured backup requires two distinct free model IDs. [OpenRouter model routing](https://openrouter.ai/docs/guides/routing/model-fallbacks) keeps the backup in the same SDK request. Availability and quotas can change.
+
+- `mode=model` means a validated model tool call was executed. The structured `support_tool_selection` log classifies the returned model as `primary`, `backup` or `other` if its reported identifier differs. Both model routes use the same authorization and tool validation.
+- `mode=fallback` means local rules selected the tool. The app still reads authorized facts. This is also the outcome if both providers are unavailable or the model proposes an invalid call.
+- `--require-model` fails if either question uses local selection. The smoke test compares the paid order, assigned rider, freshness and ETA against the customer stream after two movements. It also checks the delay classification and real offer expiry. The ordinary smoke test permits fallback.
 
 ### Check the support provider
 

@@ -113,3 +113,50 @@ async def test_failed_bootstrap_exits_nonzero_with_outstanding_reasons(
     assert report["errors"] == {"HTTP 404": 1}
     assert len(report["outstanding"]) == 2
     assert report["delivered"] == 0
+
+
+@pytest.mark.parametrize(
+    "change,strict,expected_error",
+    [
+        ({}, True, None),
+        ({"mode": "fallback"}, False, None),
+        ({"mode": "fallback"}, True, "Live tool selection"),
+        ({"eta_seconds": 120}, True, "Support facts"),
+        ({"rider_id": "unrelated"}, True, "Support facts"),
+        ({"tools": ["order_snapshot"]}, True, "Support facts"),
+        ({"reason_code": "NO_AVAILABLE_RIDERS"}, True, "Invalid delay reason"),
+    ],
+)
+async def test_support_smoke_compares_both_tools_with_sse(
+    monkeypatch, change, strict, expected_error
+):
+    from scripts.smoke import check_support
+
+    state = {
+        "order_id": "order",
+        "rider_id": "rider",
+        "status": "READY",
+        "eta_seconds": 436,
+        "freshness": "fresh",
+    }
+
+    async def reply(http, path, actor, *, json):
+        assert path == "/api/support/ask" and json["order_id"] == state["order_id"]
+        body = state | {
+            "tools": ["tracking_eta"],
+            "payment_status": "PAID",
+            "mode": "model",
+            "answer": "READY, ETA 436 seconds",
+        }
+        if json["question"] == "Why is it late?":
+            return (
+                body | {"tools": ["delay_evidence"], "reason_code": "ON_TIME"} | change
+            )
+        return body
+
+    monkeypatch.setattr(api, "request", reply)
+    if expected_error:
+        with pytest.raises(api.Failure, match=expected_error):
+            await check_support(None, {}, state, strict)
+    else:
+        await check_support(None, {}, state, strict)

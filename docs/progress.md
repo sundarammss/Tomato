@@ -373,3 +373,21 @@ The three-process API profile shares HTTP and tracking work while keeping dispat
 **Demo** — Follow [Local evaluation and simulator](../README.md#local-evaluation-and-simulator). The SQL output separates worker latency from acceptance and polling delays.
 
 **Next** — External AI integration, bonuses, repository visibility and deployment remain deferred by request.
+
+## M7 · Live OpenRouter integration after P10
+
+**Local API with external tool selection · 2026-12-26** — The [live AI rehearsal](../README.md#live-ai-rehearsal) uses the existing async OpenAI SDK, PostgreSQL, Redis, SSE and dispatch worker. The optional Compose overlay enables the key for the API while ordinary evaluation remains offline. Credentials stay out of version control. No schema, public route or response changes.
+
+OpenRouter selects a function. The server validates the name and empty arguments, binds the authenticated owner, re-reads facts and builds the answer. The optional free backup travels in the same request with a single time budget. The application checks that backup and primary are distinct free variants. An invalid provider call or exhausted provider route still leads to local selection. A successful HTTP response alone cannot establish live AI operation.
+
+| Result | Check | Evidence |
+|---|---|---|
+| FAIL | Initial provider probes | The configured free Gemma route returned HTTP 429. An initial alternate route timed out at 5 and 15 seconds. Both failures selected local tools. |
+| PASS | `uv run python scripts/smoke.py --base-url "$url" --require-model --latitude 12` on a fresh synthetic stack | The backup Liquid model selected tracking_eta. Gemma selected delay_evidence. Both responses were in model mode, agreed with the assigned READY order and matched the SSE ETA of 436 seconds. Delay evidence indicated normal progress. The order was delivered. The ignored first offer in the second scenario was replaced after 30.20 s and late acceptance was rejected. |
+| PASS | Real 60-second no-supply scenario | Created a paid READY order in an area with zero riders. A different customer received 404 and the customer could not read the admin report (403). The admin report initially said ON_TIME. At 61 seconds it reported NO_AVAILABLE_RIDERS with an empty eligibility check. The model-selected delay_evidence response agreed and left the rider and ETA unknown. The restaurant cancelled the test order afterwards. |
+| PASS | `uv run pytest -q tests/test_support.py tests/test_support_integration.py tests/test_http.py tests/test_config.py --tb=short --show-capture=no` | 66 passed in 19.14 s. Includes the controlled SDK provider, rate limiting, invalid tool arguments, authorization and free backup validation. |
+| PASS | Offline smoke after recreating only the temporary API without the live overlay | Both answers used fallback and matched the 429-second SSE estimate. Delivery and the late-acceptance scenario passed. Replacement was observed after 30.33 s. Temporary services were removed. |
+| PASS | `uv lock --check`, `uv run ruff check .`, `uv run ruff format --check .`, `git diff --check` | 96 packages resolved and 98 Python files formatted. No lint or whitespace findings. The README rehearsal passed Bash syntax validation. The private key was absent from the changed files. |
+| PASS | `uv run pytest -q --tb=short --show-capture=no` | All 309 tests passed in 338.01 s. The suite uses isolated services and a controlled local model fixture. The external model checks above ran separately. |
+
+**M7 live verification passed locally.** The model chose which facts to read. The order, rider, ETA and delay classification came from authorized tools. A future provider outage can still produce `mode=fallback`. Use the strict smoke check when demonstrating a live model. Public deployment, hosted evaluation and bonus features remain outside this verification.

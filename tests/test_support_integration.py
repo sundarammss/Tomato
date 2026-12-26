@@ -55,6 +55,7 @@ class Provider:
 
     def __init__(self):
         self.requests = []
+        self.model = "test"
         self.calls = [call("tracking_eta")]
         self.status = 200
         self.arrived = asyncio.Event()
@@ -82,7 +83,7 @@ class Provider:
                 {
                     "id": "chatcmpl-test",
                     "created": 123,
-                    "model": "test",
+                    "model": self.model,
                     "object": "chat.completion",
                     "choices": [
                         {"index": 0, "finish_reason": "tool_calls", "message": message}
@@ -108,6 +109,7 @@ async def provider(running_api):
         settings = APISettings(
             support_timeout_seconds=2,
             openrouter_api_key="local-only",
+            openrouter_free_fallback_model=None,
             openrouter_base_url=f"http://127.0.0.1:{port}/v1",
         )
         app.state.settings = settings
@@ -167,6 +169,7 @@ async def test_model_tools_and_boundaries(api, provider, capsys):
     for line, body in provider.requests:
         assert line.startswith(b"POST /v1/chat/completions ")
         assert body["tool_choice"] == "required"
+        assert "models" not in body
         assert {t["function"]["name"] for t in body["tools"]} == {
             "tracking_eta",
             "delay_evidence",
@@ -377,3 +380,29 @@ async def test_sdk_tracking_and_delay(running_api, orders_migrated, provider, tm
     delivered = (await ask(client, owner, order, WHY)).json()
     assert delivered["status"] == "DELIVERED" and delivered["eta_seconds"] == 0
     assert delivered["reason_code"] == "UNKNOWN"
+
+
+async def test_free_backup_uses_one_sdk_request_and_the_same_tool_checks(
+    api, provider, running_api, capsys
+):
+    app, client = running_api
+    owner = api[2]["customers"][0]
+    order = await place(api)
+    app.state.settings.openrouter_model = "synthetic/primary:free"
+    app.state.settings.openrouter_free_fallback_model = "synthetic/backup:free"
+    provider.model = "synthetic/backup:free"
+    answer = (await ask(client, owner, order)).raise_for_status().json()
+    assert answer["mode"] == "model" and answer["tools"] == ["tracking_eta"]
+    assert "backup" in capsys.readouterr().out
+    [(endpoint, body)] = provider.requests
+    assert endpoint == b"POST /v1/chat/completions HTTP/1.1"
+    assert body["model"] == "synthetic/primary:free"
+    assert body["models"] == ["synthetic/backup:free"]
+    assert order["id"] not in str(body) and owner["token"] not in str(body)
+    provider.calls = [call("delay_evidence", '{"order_id":"another"}')]
+    fallback = (await ask(client, owner, order, WHY)).raise_for_status().json()
+    assert fallback["mode"] == "fallback" and fallback["reason_code"] == "UNKNOWN"
+    provider.status = 429
+    limited = (await ask(client, owner, order, WHY)).raise_for_status().json()
+    assert limited["mode"] == "fallback" and limited["tools"] == ["delay_evidence"]
+    assert len(provider.requests) == 3

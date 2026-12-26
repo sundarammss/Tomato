@@ -146,3 +146,17 @@ def test_latest_offer_precedes_unassigned_wait(offer, remaining, expected):
         else None,
     )
     assert classify(current, evidence) == expected
+
+
+@pytest.mark.parametrize(
+    "primary,backup",
+    [
+        ("acme/stable", "acme/small:free"),
+        ("acme/main:free", "acme/main:free"),
+        ("acme/main:free", "acme/paid"),
+        ("acme/main:free", "model:free"),
+    ],
+)
+def test_free_backup_never_routes_to_paid_or_duplicate_model(primary, backup):
+    with pytest.raises(ValidationError):
+        settings(openrouter_model=primary, openrouter_free_fallback_model=backup)
