@@ -1,0 +1,97 @@
+name: tomato-azure
+x-runtime: &runtime
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options: {max-size: "10m", max-file: "3"}
+x-env: &env
+  DATABASE_URL: postgresql+psycopg://tomato:${POSTGRES_PASSWORD:?run init}@postgres:5432/tomato
+  QUEUE_DATABASE_URL: postgresql://tomato:${POSTGRES_PASSWORD:?run init}@postgres:5432/tomato
+  REDIS_URL: redis://redis:6379/0
+  ENABLE_BATCH_DISPATCH: "${ENABLE_BATCH_DISPATCH:-true}"
+  ENABLE_SURGE_ASSIGNMENT: "${ENABLE_SURGE_ASSIGNMENT:-true}"
+  ENABLE_RATE_LIMITING: "${ENABLE_RATE_LIMITING:-true}"
+x-app: &app
+  <<: *runtime
+  image: tomato-azure-app:local
+  init: true
+  environment: *env
+  stop_grace_period: 45s
+  depends_on:
+    postgres: {condition: service_healthy}
+    redis: {condition: service_healthy}
+services:
+  postgres:
+    <<: *runtime
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: tomato
+      POSTGRES_USER: tomato
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?run init}
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD","pg_isready","-h","127.0.0.1","-U","tomato","-d","tomato"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+  redis:
+    <<: *runtime
+    image: redis:7.4-alpine
+    command: ["redis-server","--appendonly","yes","--appendfsync","everysec"]
+    volumes: [redisdata:/data]
+    healthcheck:
+      test: ["CMD","redis-cli","ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+  api:
+    <<: *app
+    build:
+      context: .
+      dockerfile: Dockerfile.azure
+    networks: [default,edge]
+    environment:
+      <<: *env
+      JWT_SECRET: "${JWT_SECRET:?run init}"
+      ENABLE_EVAL_ROUTES: "${ENABLE_EVAL_ROUTES:-false}"
+      PAYMENT_WEBHOOK_SECRET: "${PAYMENT_WEBHOOK_SECRET:?run init}"
+      PAYMENT_REJECT_EXACT_REPLAY: "true"
+      OPENROUTER_API_KEY: "${OPENROUTER_API_KEY:-}"
+      OPENROUTER_MODEL: "${OPENROUTER_MODEL:-google/gemma-4-26b-a4b-it:free}"
+      OPENROUTER_FREE_FALLBACK_MODEL: "${OPENROUTER_FREE_FALLBACK_MODEL:-liquid/lfm-3-1.7b:free}"
+      WEB_CONCURRENCY: "${WEB_CONCURRENCY:-2}"
+    command: ["uvicorn","app.main:app","--host","0.0.0.0","--port","8000","--no-access-log","--proxy-headers","--forwarded-allow-ips=*"]
+    healthcheck:
+      test: ["CMD","python","-c","import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=6).close()"]
+      interval: 10s
+      timeout: 7s
+      retries: 8
+  worker:
+    <<: *app
+    command: ["procrastinate","--app=app.infrastructure.queue.app","worker"]
+    healthcheck:
+      test: ["CMD","python","-c","import os,psycopg,sys; c=psycopg.connect(os.environ['QUEUE_DATABASE_URL'],connect_timeout=3); sys.exit(0 if c.execute(\"SELECT EXISTS(SELECT FROM procrastinate_workers WHERE last_heartbeat > now()-interval '15 seconds')\").fetchone()[0] else 1)"]
+      interval: 10s
+      timeout: 6s
+      retries: 8
+  caddy:
+    <<: *runtime
+    image: caddy:2-alpine
+    networks: [edge]
+    depends_on:
+      api: {condition: service_healthy}
+      worker: {condition: service_healthy}
+    ports: ["80:80","443:443"]
+    environment:
+      TOMATO_DOMAIN: "${TOMATO_DOMAIN:?run init}"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddydata:/data
+      - caddyconfig:/config
+volumes:
+  pgdata:
+  redisdata:
+  caddydata:
+  caddyconfig:
+networks:
+  edge: {}

@@ -1,6 +1,74 @@
 # Tomato
 
-Tomato is a real-time food delivery backend. FastAPI and a separate Procrastinate worker share PostgreSQL 17 and Redis 7.4. Customers can create orders, retry safely and read their orders. Signed payments unlock restaurant acceptance. Authorized actors can cancel within their allowed window. When restaurants mark orders READY, a worker offers them to nearby available riders. Riders can accept their own offers, pick up orders and complete deliveries. Customers can stream live order status, rider movement and approximate ETA. The optional evaluation endpoint provisions test actors. See [optional bonuses](#optional-bonuses) and [phase evidence](docs/progress.md).
+**[Live API and Swagger UI](https://tomato.indiasouthcentral.cloudapp.azure.com/docs)** · [OpenAPI JSON](https://tomato.indiasouthcentral.cloudapp.azure.com/openapi.json) · [Readiness](https://tomato.indiasouthcentral.cloudapp.azure.com/ready)
+
+Tomato offers a paid, ready order to the nearest online rider with room to carry it. Customers follow the delivery through a live event stream and can ask about delays. FastAPI handles HTTP and streaming. A separate Procrastinate worker handles dispatch, timeouts and recovery.
+
+[Test logins](#test-logins) · [API contract](#api-contract) · [Feature status](#feature-status) · [Setup](#first-run) · [Environment example](.env.example) · [Architecture](ARCHITECTURE.md) · [Azure deployment](AZURE.md) · [AI usage log](#ai-usage-log) · [Tests](#tests)
+
+## Test logins
+
+The live demo uses synthetic orders and one-hour bearer tokens. No account registration is needed. In [Swagger UI](https://tomato.indiasouthcentral.cloudapp.azure.com/docs), expand `POST /api/eval/actors`, choose **Try it out**, paste the JSON below and click **Execute**.
+
+```json
+{
+  "riders": 2,
+  "restaurants": 1,
+  "customers": 1,
+  "near": {"lat": 13.0827, "lng": 80.2707},
+  "rider_capacity": 2
+}
+```
+
+Copy the token for the desired role into **Authorize** without the `Bearer` prefix. To switch roles, log out in the same dialog and paste the next token. For HTTP clients, use `Authorization: Bearer <token>`. Keep tokens private. The admin CLI is restricted to operators with database access.
+
+| Role | Credential | Try first |
+|---|---|---|
+| Customer | `customers[0].token` | [Create an order](#create-retry-and-read-an-order) with `restaurants[0].id` and a fresh `Idempotency-Key`. |
+| Restaurant | `restaurants[0].token` | After the [signed mock payment](#pay-and-accept-an-order), set `ACCEPTED` and then `READY`. |
+| Rider | `riders[0].token` | [Send a location](#rider-location-and-candidate-lookup) near the pickup every five seconds. Use the same rider ID to poll and accept. |
+| Admin | [Create a local admin](#local-credentials) | Read `GET /api/admin/orders/{id}/delay` on the same installation. The public hook never issues admin tokens. |
+
+For an automated walkthrough, run [the smoke test](scripts/smoke.py) on the [disposable local stack](#local-evaluation-and-simulator). It signs the original payment bytes, checks the nearest offer, observes rider movement and ETA, completes a delivery, and verifies a second order's real 30-second expiry.
+
+## API contract
+
+| Method and path | Caller and request |
+|---|---|
+| `POST /api/eval/actors` | Public when enabled. Use the [test login request](#test-logins). |
+| `POST /api/orders` | Customer. Send `Idempotency-Key` and JSON with `restaurant_id`, `delivery_location` and `total`. |
+| `GET /api/orders/{id}` | Owner, owning restaurant, assigned rider or admin. Order responses include `id`, `status` and `total`. |
+| `POST /api/payments/webhook` | Mock provider. Send `X-Signature` and the [signed payment event](#pay-and-accept-an-order). |
+| `POST /api/orders/{id}/status` | Authorized actor. Send the target `status` only. See [transition rules](ARCHITECTURE.md#from-payment-to-delivery). |
+| `POST /api/riders/{id}/location` | Matching rider. Send numeric `lat` and `lng`. |
+| `GET /api/riders/{id}/offers` | Matching rider. Each item under `offers` contains `offer_id` and `order_id`. |
+| `POST /api/riders/{id}/offers/{offerId}/accept` | Matching rider. Use the returned `offer_id` as `offerId` and send an empty body. |
+| `GET /api/orders/{id}/track` | Owning customer. Use an [SSE client](#track-an-order-live) with a bearer token. |
+| `POST /api/support/ask` | Owning customer. Send `order_id` and `question`. |
+| `GET /api/admin/orders/{id}/delay` | Admin. Read delay evidence and the reason code. |
+| `GET /api/riders/{id}/routes` | Matching rider, when batching is enabled. Read remaining accepted stops. |
+
+## Feature status
+
+| Area | Status and evidence |
+|---|---|
+| M1–M2 · Identity and orders | Four JWT roles, validation, cancellation and customer-scoped idempotency. [Race tests](tests/test_orders_integration.py) cover simultaneous retries. |
+| M3–M4 · Presence and dispatch | Redis GEO, 60-second presence, 5 km search and 30-second offers. [Worker tests](tests/test_dispatch_integration.py) and [acceptance tests](tests/test_delivery_integration.py) exercise capacity and late acceptance. |
+| M5 · Tracking | [Customer SSE](#track-an-order-live) includes status, movement and estimated travel time. A stale position makes the active ETA unknown. |
+| M6 · Payment | HMAC verification gates acceptance. The live demo rejects identical signed replays with HTTP 409. Local strict rejection is opt-in. |
+| M7 · Support | [Order and delay tools](#ask-about-an-order) use authorized records. Provider availability varies. The response identifies model selection or local fallback. |
+| G1–G2 · Engineering | [Integration tests](#tests) use real PostgreSQL, Redis and workers. The [simulator](scripts/simulator.py) defaults to 200 orders and 100 moving riders. |
+| Bonuses | The Azure evaluation configuration enables [shared throttling, route pairing and surge-aware retries](#optional-bonuses). Surge changes retry timing while preserving nearest-rider ranking. All three default off locally. |
+
+In the **27 December 2026 Azure rehearsal**, 100 moving riders delivered 300 orders in 111.07 seconds. All 300 streams showed movement and completed. The [database audit](scripts/check_simulation.sql) found zero incorrect winners and zero over-capacity intervals. The 95th percentile was 476 ms from READY to offer creation and 6.29 s from the client's READY request to observed acceptance, including polling. The [paced scenario](#local-evaluation-and-simulator) used a common pickup, six-second simulated trips and 100 seconds of admissions. Sustained 50,000-order days remain unverified.
+
+## AI usage log
+
+| When | How AI was used | Verification and limits |
+|---|---|---|
+| 23–26 Dec 2026 | Codex assisted with the order and dispatch design, backend implementation and integration tests. | The [engineering log](docs/progress.md) records migrations, failed experiments, corrections, worker races and live SSE checks. |
+| 26–27 Dec 2026 | At runtime, OpenRouter selects `order_snapshot`, `tracking_eta` or `delay_evidence`. Only allowlisted support terms go to the model. The server binds identity and order, validates empty arguments and builds the answer from tool results. | [Provider tests](tests/test_support_integration.py) cover invalid calls, outages and invented text. A live retest used the model for both questions. Other runs used local selection for lateness. Check `mode` and `tools` on each response. |
+| 27 Dec 2026 | Codex assisted the deployment rehearsal, API audit and documentation. | Anonymous HTTPS checks, signed test payments, expiry, tracking and bonus tests exercised the evaluation API. The [strict provider check](#live-ai-rehearsal) treats fallback as a failed model check. |
 
 ## First run
 

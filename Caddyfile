@@ -1,0 +1,6 @@
+{$TOMATO_DOMAIN} {
+    redir / /docs 302
+    reverse_proxy api:8000 {
+        flush_interval -1
+    }
+}

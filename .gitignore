@@ -17,3 +17,11 @@ wheels/
 .ruff_cache/
 .mypy_cache/
 .coverage
+
+# Local walkthrough credentials and database backups
+*.pem
+*.key
+*.dump
+actors.json
+actors.json.order
+admin.json
