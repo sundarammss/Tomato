@@ -22,6 +22,8 @@ Run from the repository root. Replace `HOSTNAME` with the full DNS name, without
 
 The [deployment script](azure.sh) generates private PostgreSQL and JWT credentials, prompts for a dedicated OpenRouter key and refuses to overwrite an existing `.env`. A blank key selects the local support tools. Set a provider spending limit and keep both configured model IDs distinct and free when using the backup. Never share the environment file or rendered Compose configuration.
 
+Azure defaults to `SUPPORT_TIMEOUT_SECONDS=10`. This covers both model requests together. The [support guide](README.md#live-ai-rehearsal) explains when the API retries and how to verify which tool ran. If you change the timeout in the VM's private `.env`, apply it with `sudo ./azure.sh up -d --no-deps --no-build --wait api` after building the current image.
+
 Deployment builds the image, waits for the data services, runs Alembic and installs the queue schema if absent. The VM defaults enable strict replay rejection and all three bonuses. The worker health check looks for a recent queue heartbeat.
 
 ## Verify from a separate machine

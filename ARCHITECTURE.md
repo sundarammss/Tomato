@@ -59,7 +59,7 @@ The [support provider](src/app/modules/support/provider.py) can select three rea
 | `tracking_eta` | Order facts, rider freshness and travel estimate |
 | `delay_evidence` | Tracking facts plus the [delay classification](src/app/modules/support/delay.py) based on timestamps, offers, presence and available supply |
 
-The server renders answers from these facts and ignores model prose. Invalid calls, missing credentials or provider failures select the tools locally and return `mode=fallback`. The admin report reads delay evidence directly. Insufficient evidence yields `UNKNOWN`.
+The server renders answers from these facts and ignores model prose. When a free backup is configured, the API can retry an invalid call or transient failure once within the original deadline. It executes only validated calls. If credentials are missing or selection fails, the server selects the tools locally and returns `mode=fallback`. The admin report reads delay evidence directly. Insufficient evidence yields `UNKNOWN`.
 
 ## Trade-offs
 

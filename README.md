@@ -592,10 +592,12 @@ Use Bash from the repository root. This creates synthetic actors on a separate, 
 )
 ```
 
-The live overlay gives each question a 10-second budget. It enables `OPENROUTER_FREE_FALLBACK_MODEL=liquid/lfm-3-1.7b:free` as a backup if the primary is rate-limited or unavailable. To use the same route in ordinary development, set this variable alongside a different `:free` primary in the API environment and recreate the API. With the backup unset, normal development uses a single model. A configured backup requires two distinct free model IDs. [OpenRouter model routing](https://openrouter.ai/docs/guides/routing/model-fallbacks) keeps the backup in the same SDK request. Availability and quotas can change.
+Azure and the live overlay give model selection ten seconds per question by default. They configure `OPENROUTER_FREE_FALLBACK_MODEL=liquid/lfm-3-1.7b:free` alongside a distinct `:free` primary. [OpenRouter routing](https://openrouter.ai/docs/guides/routing/model-fallbacks) can switch models within a request. To enable this in development, set both model IDs in the API environment and recreate the API.
+
+With the free pair configured, the API reserves 40% of the time budget for one retry. It retries invalid tool calls, timeouts and transient provider errors with a stricter prompt, preferring the other model when it can identify which one failed. It never sends the rejected output back. Authentication errors and rate limits with a `Retry-After` header go straight to local selection. Leaving the backup unset in ordinary development limits the API to one request.
 
 - `mode=model` means a validated model tool call was executed. The structured `support_tool_selection` log classifies the returned model as `primary`, `backup` or `other` if its reported identifier differs. Both model routes use the same authorization and tool validation.
-- `mode=fallback` means local rules selected the tool. The app still reads authorized facts. This is also the outcome if both providers are unavailable or the model proposes an invalid call.
+- `mode=fallback` means local rules selected the tool. The app still reads authorized facts. Check `support_provider_retry` and `support_provider_fallback` in the API logs if the provider is unavailable or returns invalid calls.
 - `--require-model` fails if either question uses local selection. The smoke test compares the paid order, assigned rider, freshness and ETA against the customer stream after two movements. It also checks the delay classification and real offer expiry. The ordinary smoke test permits fallback.
 
 ### Check the support provider

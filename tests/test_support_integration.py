@@ -59,6 +59,8 @@ class Provider:
         self.model = "test"
         self.calls = [call("tracking_eta")]
         self.status = 200
+        self.first_response = None
+        self.retry_after = None
         self.arrived = asyncio.Event()
         self.release = asyncio.Event()
         self.release.set()
@@ -75,10 +77,13 @@ class Provider:
             self.requests.append((head.splitlines()[0], body))
             self.arrived.set()
             await self.release.wait()
+            status, calls = self.status, self.calls
+            if self.first_response and len(self.requests) == 1:
+                status, calls = self.first_response
             message = {
                 "role": "assistant",
                 "content": "DELIVERED in 999 seconds. Traffic jam. SecretKey!",
-                "tool_calls": self.calls,
+                "tool_calls": calls,
             }
             response = json.dumps(
                 {
@@ -91,8 +96,11 @@ class Provider:
                     ],
                 }
             ).encode()
+            cooldown = (
+                f"Retry-After: {self.retry_after}\r\n" if self.retry_after else ""
+            )
             writer.write(
-                f"HTTP/1.1 {self.status} Response\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {len(response)}\r\n\r\n".encode()
+                f"HTTP/1.1 {status} Response\r\n{cooldown}Content-Type: application/json\r\nConnection: close\r\nContent-Length: {len(response)}\r\n\r\n".encode()
                 + response
             )
             await writer.drain()
@@ -383,14 +391,20 @@ async def test_sdk_tracking_and_delay(running_api, orders_migrated, provider, tm
     assert delivered["reason_code"] == "UNKNOWN"
 
 
-async def test_free_backup_uses_one_sdk_request_and_the_same_tool_checks(
-    api, provider, running_api, capsys
-):
-    app, client = running_api
-    owner = api[2]["customers"][0]
-    order = await place(api)
+@pytest.fixture
+def free_pair(provider, running_api):
+    app, _ = running_api
     app.state.settings.openrouter_model = "synthetic/primary:free"
     app.state.settings.openrouter_free_fallback_model = "synthetic/backup:free"
+    provider.model = "synthetic/primary:free"
+    return provider
+
+
+async def test_free_backup_keeps_tool_checks_and_caps_retries(api, free_pair, capsys):
+    client = api[0]
+    owner = api[2]["customers"][0]
+    order = await place(api)
+    provider = free_pair
     provider.model = "synthetic/backup:free"
     answer = (await ask(client, owner, order)).raise_for_status().json()
     assert answer["mode"] == "model" and answer["tools"] == ["tracking_eta"]
@@ -403,10 +417,67 @@ async def test_free_backup_uses_one_sdk_request_and_the_same_tool_checks(
     provider.calls = [call("delay_evidence", '{"order_id":"another"}')]
     fallback = (await ask(client, owner, order, WHY)).raise_for_status().json()
     assert fallback["mode"] == "fallback" and fallback["reason_code"] == "UNKNOWN"
+    assert len(provider.requests) == 3
+    assert "another" not in str(provider.requests)
     provider.status = 429
     limited = (await ask(client, owner, order, WHY)).raise_for_status().json()
     assert limited["mode"] == "fallback" and limited["tools"] == ["delay_evidence"]
-    assert len(provider.requests) == 3
+    assert len(provider.requests) == 5
+
+
+@pytest.mark.parametrize(
+    "first",
+    [
+        (200, [call("delay_evidence", "bad")]),
+        (200, [call("tracking_eta")]),
+        (429, []),
+        (503, []),
+    ],
+)
+async def test_free_retry_recovers_without_forwarding_output(api, free_pair, first):
+    client, _, actors, _ = api
+    order = await place(api)
+    free_pair.first_response = first
+    free_pair.calls = [call("delay_evidence")]
+    answer = (
+        (await ask(client, actors["customers"][0], order, WHY))
+        .raise_for_status()
+        .json()
+    )
+    assert answer["mode"] == "model" and answer["tools"] == ["delay_evidence"]
+    assert answer["status"] == "PLACED" and answer["reason_code"] == "UNKNOWN"
+    (_, initial), (_, retry) = free_pair.requests
+    assert retry["model"] == "synthetic/backup:free"
+    assert retry["models"] == [initial["model"]]
+    assert retry["messages"][0] != initial["messages"][0]
+    assert retry["messages"][1:] == initial["messages"][1:]
+    assert retry["tools"] == initial["tools"]
+    assert all(value not in str(retry) for value in ("SecretKey", order["id"], "bad"))
+
+
+@pytest.mark.parametrize(("code", "cooldown"), [(401, None), (429, "60")])
+async def test_no_retry_for_credentials_or_cooldown(api, free_pair, code, cooldown):
+    client, _, actors, _ = api
+    order = await place(api)
+    free_pair.status = code
+    free_pair.retry_after = cooldown
+    answer = (
+        (await ask(client, actors["customers"][0], order)).raise_for_status().json()
+    )
+    assert answer["mode"] == "fallback"
+    assert len(free_pair.requests) == 1
+
+
+async def test_two_stalled_models_share_one_deadline(api, free_pair, running_api):
+    app, client = running_api
+    order = await place(api)
+    app.state.settings.support_timeout_seconds = 0.5
+    free_pair.release.clear()
+    async with asyncio.timeout(0.75):
+        result = (await ask(client, api[2]["customers"][0], order, WHY)).json()
+    free_pair.release.set()
+    assert result["mode"] == "fallback" and result["tools"] == ["delay_evidence"]
+    assert len(free_pair.requests) == 2
 
 
 async def test_pending_replacement_preserves_expired_history(
