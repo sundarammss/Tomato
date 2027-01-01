@@ -49,3 +49,31 @@ jobs:
             uv run python scripts/check_bonuses.py --base-url "$url" --latitude 15
           fi
           uv run python scripts/simulator.py --base-url "$url" --latitude 14 --orders 8 --riders 4 --track
+
+  deploy:
+    needs: tests
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master' && github.repository == 'sundarammss/Tomato'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions: {}
+    environment: azure-production
+    concurrency:
+      group: tomato-azure-production
+      cancel-in-progress: false
+    steps:
+      - name: Deploy tested commit and check HTTPS readiness
+        env:
+          DEPLOY_KEY: ${{ secrets.AZURE_DEPLOY_KEY }}
+          HOST: tomato.indiasouthcentral.cloudapp.azure.com
+        run: |
+          set -euo pipefail
+          umask 077
+          key=$(mktemp)
+          trap 'rm -f "$key" "$key.hosts"' EXIT
+          printf '%s\n' "$DEPLOY_KEY" > "$key"
+          unset DEPLOY_KEY
+          echo "$HOST ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHkZET0H300VOVZYhz4npQC6bqfPOPNjBNVxvTuPD2dt" > "$key.hosts"
+          ssh -T -i "$key" -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=20 \
+            -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$key.hosts" \
+            "azureuser@$HOST" "$GITHUB_SHA"
+          curl -fsS --max-time 10 --retry 6 --retry-all-errors --retry-delay 5 "https://$HOST/ready"

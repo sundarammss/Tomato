@@ -53,3 +53,40 @@ Create a private backup outside the checkout and verify it on a separate recover
 umask 077
 ./azure.sh exec -T postgres pg_dump -U tomato -d tomato -Fc > "$HOME/tomato-$(date -u +%Y%m%d-%H%M%S).dump"
 ```
+
+## Automatic production updates
+
+The [Tomato checks workflow](.github/workflows/tests.yml) deploys pushes to
+`master` after both test configurations pass. Pull requests only run checks.
+Deployments are serialized. A stale SHA fails the deployment check. Rerun
+failed jobs only for the current head of `master`.
+
+The GitHub environment `azure-production` allows only the `master` branch.
+Its `AZURE_DEPLOY_KEY` secret is a dedicated SSH private key. The matching
+public key in azureuser's authorized_keys has the following prefix.
+
+```text
+restrict,command="/home/azureuser/tomato-deploy.sh"
+```
+
+The workflow pins the VM's Ed25519 host key. Verify a replacement through
+an independent admin connection before changing the pin. The VM needs
+Git and outbound HTTPS to the public repository. The forced command is
+installed separately. After reviewing changes to it, run the following
+on the VM from a trusted checkout as azureuser.
+
+```bash
+install -m 700 scripts/azure-deploy.sh ~/tomato-deploy.sh
+```
+
+The command stages a clean checkout, preserves only the private .env,
+and prebuilds the image. Expect downtime during backup, migrations and
+service startup. The named volumes stay in place. GitHub checks public
+HTTPS readiness after Compose reports healthy services.
+
+On failure inspect ~/tomato-deploy.log and run ~/tomato/azure.sh ps.
+Each update keeps the previous checkout including its private settings
+and a PostgreSQL dump under ~/tomato-backups/release.*. Keep these
+private, monitor disk usage and rotate old copies after verifying off-VM
+backups. If migrations began, check schema compatibility before restoring
+code or data. There is no automatic database rollback.
