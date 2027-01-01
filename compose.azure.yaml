@@ -71,6 +71,8 @@ services:
     <<: *app
     command: ["procrastinate","--app=app.infrastructure.queue.app","worker"]
     healthcheck:
+      # Pruning stale workers can take minutes on large job histories.
+      start_period: 12m
       test: ["CMD","python","-c","import os,psycopg,sys; c=psycopg.connect(os.environ['QUEUE_DATABASE_URL'],connect_timeout=3); sys.exit(0 if c.execute(\"SELECT EXISTS(SELECT FROM procrastinate_workers WHERE last_heartbeat > now()-interval '15 seconds')\").fetchone()[0] else 1)"]
       interval: 10s
       timeout: 6s
@@ -81,7 +83,6 @@ services:
     networks: [edge]
     depends_on:
       api: {condition: service_healthy}
-      worker: {condition: service_healthy}
     ports: ["80:80","443:443"]
     environment:
       TOMATO_DOMAIN: "${TOMATO_DOMAIN:?run init}"

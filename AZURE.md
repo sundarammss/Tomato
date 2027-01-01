@@ -80,8 +80,11 @@ install -m 700 scripts/azure-deploy.sh ~/tomato-deploy.sh
 ```
 
 The command stages a clean checkout, preserves only the private .env,
-and prebuilds the image. Expect downtime during backup, migrations and
-service startup. The named volumes stay in place. GitHub checks public
+and prebuilds the image. PostgreSQL takes a consistent online snapshot
+before services stop. Writes after the snapshot are outside that backup.
+Expect downtime during migrations and API startup. HTTPS resumes once
+the API is healthy. Dispatch may take longer to resume while the worker
+cleans up stale records. The deployment requires a healthy worker. The named volumes stay in place. GitHub checks public
 HTTPS readiness after Compose reports healthy services.
 
 On failure inspect ~/tomato-deploy.log and run ~/tomato/azure.sh ps.

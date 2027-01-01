@@ -26,16 +26,16 @@ install -m 600 "$live/.env" "$stage/.env"
 echo "Building $sha" >&3
 "$stage/azure.sh" config --quiet
 "$stage/azure.sh" build api
-head=$(git ls-remote --exit-code "$repo" refs/heads/master)
-[[ ${head%%[[:space:]]*} == "$sha" ]]
 mkdir -p tomato-backups
 backup=$(mktemp -d "$HOME/tomato-backups/release.XXXXXXXX")
-echo 'Stopping application services and backing up PostgreSQL' >&3
+echo 'Backing up PostgreSQL online' >&3
+"$live/azure.sh" exec -T postgres pg_dump -U tomato -d tomato -Fc -Z 1 > "$backup/tomato.dump"
+[[ -s $backup/tomato.dump ]]
+head=$(git ls-remote --exit-code "$repo" refs/heads/master)
+[[ ${head%%[[:space:]]*} == "$sha" ]]
 # Until migrations start, the existing containers can safely resume.
 trap '"$live/azure.sh" start api worker caddy || true; echo "Update aborted before migrations. Check ~/tomato-deploy.log." >&3' ERR
 "$live/azure.sh" stop caddy api worker
-"$live/azure.sh" exec -T postgres pg_dump -U tomato -d tomato -Fc > "$backup/tomato.dump"
-[[ -s $backup/tomato.dump ]]
 mv "$live" "$backup/previous"
 if ! mv "$stage" "$live"; then
   mv "$backup/previous" "$live"
